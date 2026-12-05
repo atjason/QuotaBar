@@ -11,7 +11,7 @@ public enum IconSource: String, Codable, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .combined: return "Combined (Average 5h)"
+        case .combined: return "Combined (5h)"
         case .codex: return "Codex (5h)"
         case .gemini: return "Gemini (5h)"
         }
@@ -78,43 +78,43 @@ public enum ResetProximity: Equatable, Sendable {
 }
 
 public struct Config: Codable, Sendable {
-    public var codexRefreshSeconds = 600
-    public var agyRefreshSeconds = 1800
+    public static let allowedRefreshMinutes = [5, 10, 15, 30]
+
+    public var refreshMinutes = 10
     public var greenThreshold = 70.0
     public var orangeThreshold = 30.0
     public var iconSource: IconSource = .combined
     public var theme: AppTheme = .system
     public var launchAtLogin = true
-    public var proxyMode = "system"
-    public var proxyPort = 6152
+    public var codexEnabled = true
+    public var agyEnabled = true
     public var codexAuthPath = ""
     public var agyPath = ""
+
+    public var refreshSeconds: Int { refreshMinutes * 60 }
+
     public init() {}
     enum CodingKeys: String, CodingKey {
-        case codexRefreshSeconds, agyRefreshSeconds, greenThreshold, orangeThreshold, iconSource, theme
-        case launchAtLogin, proxyMode, proxyPort, codexAuthPath, agyPath
+        case refreshMinutes, greenThreshold, orangeThreshold, iconSource, theme
+        case launchAtLogin, codexEnabled, agyEnabled, codexAuthPath, agyPath
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        codexRefreshSeconds = try c.decodeIfPresent(Int.self, forKey: .codexRefreshSeconds) ?? 600
-        agyRefreshSeconds = try c.decodeIfPresent(Int.self, forKey: .agyRefreshSeconds) ?? 1800
+        refreshMinutes = try c.decodeIfPresent(Int.self, forKey: .refreshMinutes) ?? 10
         greenThreshold = try c.decodeIfPresent(Double.self, forKey: .greenThreshold) ?? 70.0
         orangeThreshold = try c.decodeIfPresent(Double.self, forKey: .orangeThreshold) ?? 30.0
         iconSource = try c.decodeIfPresent(IconSource.self, forKey: .iconSource) ?? .combined
         theme = try c.decodeIfPresent(AppTheme.self, forKey: .theme) ?? .system
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
-        proxyMode = try c.decodeIfPresent(String.self, forKey: .proxyMode) ?? "system"
-        proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort) ?? 6152
+        codexEnabled = try c.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? true
+        agyEnabled = try c.decodeIfPresent(Bool.self, forKey: .agyEnabled) ?? true
         codexAuthPath = try c.decodeIfPresent(String.self, forKey: .codexAuthPath) ?? ""
         agyPath = try c.decodeIfPresent(String.self, forKey: .agyPath) ?? ""
     }
     public mutating func normalize() {
-        codexRefreshSeconds = 600
-        agyRefreshSeconds = 1800
+        if !Self.allowedRefreshMinutes.contains(refreshMinutes) { refreshMinutes = 10 }
         greenThreshold = min(100, max(0, greenThreshold))
         orangeThreshold = min(greenThreshold, max(0, orangeThreshold))
-        if !(1...65535).contains(proxyPort) { proxyPort = 6152 }
-        if proxyMode != "localHTTP" { proxyMode = "system" }
     }
 }
 public struct Quota: Codable, Equatable, Sendable {
@@ -293,12 +293,13 @@ public enum Parse {
         return "\(Int(seconds / 86400))d ago"
     }
     public static func gaugeValue(source: IconSource, snapshots: [String: Snapshot], errors: [String: String], config: Config, now: Date = Date()) -> Double? {
-        func fresh(_ key: String, maxAge: TimeInterval) -> Snapshot? {
+        let maxAge = Double(config.refreshSeconds * 2)
+        func fresh(_ key: String) -> Snapshot? {
             guard errors[key] == nil, let s = snapshots[key], now.timeIntervalSince(s.captured) <= maxAge else { return nil }
             return s
         }
-        let codex5h = fresh("Codex", maxAge: Double(config.codexRefreshSeconds * 2))?.rows.first(where: { $0.isFiveHour })?.remaining
-        let googleRows = fresh("Google", maxAge: Double(config.agyRefreshSeconds * 2))?.rows ?? []
+        let codex5h = config.codexEnabled ? fresh("Codex")?.rows.first(where: { $0.isFiveHour })?.remaining : nil
+        let googleRows = config.agyEnabled ? (fresh("Google")?.rows ?? []) : []
         let gemini5h = googleRows.first(where: { group($0.family) == "Gemini" && $0.isFiveHour })?.remaining
         switch source {
         case .codex: return codex5h

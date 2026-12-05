@@ -17,7 +17,7 @@ Built with pure **Swift + AppKit** — zero third-party dependencies, no WebView
 - **Simple & ultra-lightweight**: Native AppKit menu-bar app with no Dock icon, zero external packages, and minimal RAM/CPU overhead.
 - **At-a-glance menu bar gauge**: Needle angle and color reflect remaining 5h quota (Combined average of Codex + Gemini, Codex, or Gemini).
 - **Clear quota breakdown**: `5h` and `1w` progress bars with color thresholds (green `>=70%`, orange `30%–69%`, red `<30%`), `HH:mm` reset time for `5h`, and `xd xh` countdown for `1w`.
-- **Smart refresh**: Periodic background refresh (Codex every 10 min, Antigravity every 30 min) plus manual **Refresh**, with in-flight request coalescing and stale-cache fallback on errors.
+- **Smart refresh**: Unified periodic background refresh (configurable 5, 10, 15, or 30 min; default 10 min) plus manual **Refresh**, per-source enable/disable toggles, in-flight request coalescing, and stale-cache fallback on errors.
 - **Appearance & shortcuts**: Supports System, Light, and Dark modes. Press `R` to refresh, `S` to open Settings.
 
 ## Quick Start
@@ -39,7 +39,7 @@ Requires macOS 15+ and Xcode Command Line Tools (`xcode-select --install`).
 ## Configuration & Proxy
 
 - Runtime settings (`~/quotabar/config.json`) and cached quota snapshots (`~/quotabar/cache.json`, no tokens) are stored locally with `0600` permissions. See `config.example.json` for all keys.
-- Uses macOS system proxy settings by default. An optional local HTTP proxy (`127.0.0.1:6152`) can be enabled in Settings. TLS verification is always enabled.
+- Uses macOS system proxy settings automatically. TLS verification is always enabled.
 
 ## Development
 

@@ -108,6 +108,22 @@ final class QuotaCoreTests: XCTestCase {
         let staleSnapshots = ["Codex": Snapshot(plan: nil, rows: codex.rows, captured: now.addingTimeInterval(-2000)), "Google": google]
         XCTAssertEqual(Parse.gaugeValue(source: .combined, snapshots: staleSnapshots, errors: [:], config: config, now: now) ?? -1, 60, accuracy: 0.001)
 
+        // Disabled sources should be excluded from gauge calculations
+        var codexOff = Config()
+        codexOff.codexEnabled = false
+        XCTAssertNil(Parse.gaugeValue(source: .codex, snapshots: snapshots, errors: [:], config: codexOff, now: now))
+        XCTAssertEqual(Parse.gaugeValue(source: .combined, snapshots: snapshots, errors: [:], config: codexOff, now: now) ?? -1, 60, accuracy: 0.001)
+
+        var agyOff = Config()
+        agyOff.agyEnabled = false
+        XCTAssertNil(Parse.gaugeValue(source: .gemini, snapshots: snapshots, errors: [:], config: agyOff, now: now))
+        XCTAssertEqual(Parse.gaugeValue(source: .combined, snapshots: snapshots, errors: [:], config: agyOff, now: now) ?? -1, 90, accuracy: 0.001)
+
+        var bothOff = Config()
+        bothOff.codexEnabled = false
+        bothOff.agyEnabled = false
+        XCTAssertNil(Parse.gaugeValue(source: .combined, snapshots: snapshots, errors: [:], config: bothOff, now: now))
+
         XCTAssertEqual(QuotaLevel.forPercent(70), .healthy)
         XCTAssertEqual(QuotaLevel.forPercent(69.9), .warning)
         XCTAssertEqual(QuotaLevel.forPercent(30), .warning)
@@ -146,32 +162,47 @@ final class QuotaCoreTests: XCTestCase {
 
     func testConfigDefaultsAndMigration() throws {
         var c = Config()
-        c.proxyPort = 0
+        c.refreshMinutes = 7
         c.normalize()
-        XCTAssertEqual(c.proxyPort, 6152)
-        XCTAssertEqual(c.codexRefreshSeconds, 600)
-        XCTAssertEqual(c.agyRefreshSeconds, 1800)
+        XCTAssertEqual(c.refreshMinutes, 10)
+        XCTAssertEqual(c.refreshSeconds, 600)
         XCTAssertEqual(c.greenThreshold, 70)
         XCTAssertEqual(c.orangeThreshold, 30)
         XCTAssertEqual(c.iconSource, .combined)
         XCTAssertEqual(c.theme, .system)
-        XCTAssertEqual(c.proxyMode, "system")
+        XCTAssertTrue(c.codexEnabled)
+        XCTAssertTrue(c.agyEnabled)
 
-        let legacy = try JSONDecoder().decode(Config.self, from: data(#"{"codexAuthPath":"","googleClientID":"old-client","iconSource":"claude_gpt","theme":"sepia","proxyMode":"system","proxyPort":6152,"warningPercent":20,"criticalPercent":10}"#))
+        for mins in Config.allowedRefreshMinutes {
+            var valid = Config()
+            valid.refreshMinutes = mins
+            valid.normalize()
+            XCTAssertEqual(valid.refreshMinutes, mins)
+            XCTAssertEqual(valid.refreshSeconds, mins * 60)
+        }
+
+        let legacy = try JSONDecoder().decode(Config.self, from: data(#"{"codexAuthPath":"","codexRefreshSeconds":600,"agyRefreshSeconds":1800,"googleClientID":"old-client","iconSource":"claude_gpt","theme":"sepia","proxyMode":"localHTTP","proxyPort":6152,"warningPercent":20,"criticalPercent":10}"#))
         XCTAssertEqual(legacy.agyPath, "")
-        XCTAssertEqual(legacy.codexRefreshSeconds, 600)
-        XCTAssertEqual(legacy.agyRefreshSeconds, 1800)
+        XCTAssertEqual(legacy.refreshMinutes, 10)
+        XCTAssertEqual(legacy.refreshSeconds, 600)
         XCTAssertEqual(legacy.greenThreshold, 70)
         XCTAssertEqual(legacy.orangeThreshold, 30)
         XCTAssertEqual(legacy.iconSource, .combined)
         XCTAssertEqual(legacy.theme, .system)
+        XCTAssertTrue(legacy.codexEnabled)
+        XCTAssertTrue(legacy.agyEnabled)
 
         for theme in AppTheme.allCases {
             var cfg = Config()
             cfg.theme = theme
+            cfg.refreshMinutes = 15
+            cfg.codexEnabled = false
             let encoded = try JSONEncoder().encode(cfg)
             let decoded = try JSONDecoder().decode(Config.self, from: encoded)
             XCTAssertEqual(decoded.theme, theme)
+            XCTAssertEqual(decoded.refreshMinutes, 15)
+            XCTAssertFalse(decoded.codexEnabled)
+            XCTAssertTrue(decoded.agyEnabled)
         }
     }
 }

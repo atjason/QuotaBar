@@ -1,13 +1,12 @@
 {
+  "agyEnabled": true,
   "agyPath": "",
-  "agyRefreshSeconds": 1800,
   "codexAuthPath": "",
-  "codexRefreshSeconds": 600,
+  "codexEnabled": true,
   "greenThreshold": 70,
   "iconSource": "combined",
   "launchAtLogin": true,
   "orangeThreshold": 30,
-  "proxyMode": "system",
-  "proxyPort": 6152,
+  "refreshMinutes": 10,
   "theme": "system"
 }

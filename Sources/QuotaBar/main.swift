@@ -315,32 +315,45 @@ private final class FooterRowView: NSView {
     }
 }
 
+private final class SettingsWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) {
+        performClose(sender)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+            performClose(nil)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 @MainActor final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     let directory = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("quotabar", isDirectory: true)
     var config = Config()
     var http: HTTP!
     var snapshots: [String: Snapshot] = [:]
     var errors: [String: String] = [:]
-    var lastCodexAttempt: Date?
-    var lastAgyAttempt: Date?
+    var lastRefreshAttempt: Date?
     var refreshingCodex = false
     var refreshingGoogle = false
     var refreshing: Bool { refreshingCodex || refreshingGoogle }
     var status: NSStatusItem!
     var popover: NSPopover?
-    var codexTimer: Timer?
-    var agyTimer: Timer?
+    var refreshTimer: Timer?
     var displayTimer: Timer?
     var window: NSWindow?
     var themeControl: NSSegmentedControl?
     var iconSourcePopup: NSPopUpButton?
-    var advancedToggleButton: NSButton?
-    var advancedStack: NSStackView?
+    var refreshIntervalPopup: NSPopUpButton?
+    var codexSwitch: NSSwitch?
+    var agySwitch: NSSwitch?
     var agyPath: NSTextField?
     var authPath: NSTextField?
-    var proxy: NSButton?
-    var port: NSTextField?
     var startup: NSButton?
+    var saveButton: NSButton?
+    var actionRow: NSStackView?
     var settingsMessage: NSTextField?
     private var headerUpdates: [(SectionHeaderView, String)] = []
     private var resetUpdates: [(QuotaRowView, Quota)] = []
@@ -361,11 +374,12 @@ private final class FooterRowView: NSView {
             errors["Settings"] = "Could not read or create configuration. Check ~/quotabar/config.json."
         }
         config.normalize()
-        http = HTTP(config)
+        http = HTTP()
         setupMainMenu()
         if let d = try? Data(contentsOf: cacheURL), let s = try? JSONDecoder().decode([String: Snapshot].self, from: d) {
             snapshots = s
-            for key in s.keys { errors[key] = "Cached data; awaiting refresh" }
+            if config.codexEnabled, s["Codex"] != nil { errors["Codex"] = "Cached data; awaiting refresh" }
+            if config.agyEnabled, s["Google"] != nil { errors["Google"] = "Cached data; awaiting refresh" }
         }
 
         status = NSStatusBar.system.statusItem(withLength: 26)
@@ -378,18 +392,19 @@ private final class FooterRowView: NSView {
             catch { errors["Startup"] = "Login item registration failed; check System Settings." }
         }
 
-        let ct = Timer(timeInterval: TimeInterval(config.codexRefreshSeconds), target: self, selector: #selector(backgroundRefreshCodex(_:)), userInfo: nil, repeats: true)
-        ct.tolerance = 30
-        RunLoop.main.add(ct, forMode: .common)
-        codexTimer = ct
-
-        let at = Timer(timeInterval: TimeInterval(config.agyRefreshSeconds), target: self, selector: #selector(backgroundRefreshAgy(_:)), userInfo: nil, repeats: true)
-        at.tolerance = 60
-        RunLoop.main.add(at, forMode: .common)
-        agyTimer = at
+        rescheduleRefreshTimer()
 
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         refreshAll()
+    }
+
+    private func rescheduleRefreshTimer() {
+        refreshTimer?.invalidate()
+        let interval = TimeInterval(config.refreshSeconds)
+        let t = Timer(timeInterval: interval, target: self, selector: #selector(backgroundRefresh(_:)), userInfo: nil, repeats: true)
+        t.tolerance = min(60, interval * 0.1)
+        RunLoop.main.add(t, forMode: .common)
+        refreshTimer = t
     }
 
     func write<T: Encodable>(_ value: T, to path: URL) throws {
@@ -399,55 +414,66 @@ private final class FooterRowView: NSView {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
     }
 
-    @objc func backgroundRefreshCodex(_ timer: Timer) { refreshCodex() }
-    @objc func backgroundRefreshAgy(_ timer: Timer) { refreshAntigravity() }
+    @objc func backgroundRefresh(_ timer: Timer) { refreshAll() }
 
     @objc func woke(_ notification: Notification) {
         let now = Date()
-        if lastCodexAttempt.map({ now.timeIntervalSince($0) >= TimeInterval(config.codexRefreshSeconds) }) ?? true {
-            refreshCodex()
-        }
-        if lastAgyAttempt.map({ now.timeIntervalSince($0) >= TimeInterval(config.agyRefreshSeconds) }) ?? true {
-            refreshAntigravity()
+        if lastRefreshAttempt.map({ now.timeIntervalSince($0) >= TimeInterval(config.refreshSeconds) }) ?? true {
+            refreshAll()
         }
     }
 
     @objc func refreshNow() { refreshAll() }
 
     func refreshAll() {
-        refreshCodex()
-        refreshAntigravity()
+        if config.codexEnabled || config.agyEnabled {
+            lastRefreshAttempt = Date()
+        }
+        if config.codexEnabled { refreshCodex() }
+        if config.agyEnabled { refreshAntigravity() }
     }
 
     func refreshCodex() {
-        guard !refreshingCodex else { return }
+        guard config.codexEnabled, !refreshingCodex else { return }
         refreshingCodex = true
-        lastCodexAttempt = Date()
-        footerRowView?.setRefreshing(true)
+        updateRefreshUI()
         let c = config, h = http!
         Task {
             let res = await result { try await CodexProvider.fetch(c, h) }
             apply(res, name: "Codex")
             persistCache()
             refreshingCodex = false
+            updateRefreshUI()
             updateIcon()
             refreshPopoverContent()
         }
     }
 
     func refreshAntigravity() {
-        guard !refreshingGoogle else { return }
+        guard config.agyEnabled, !refreshingGoogle else { return }
         refreshingGoogle = true
-        lastAgyAttempt = Date()
-        footerRowView?.setRefreshing(true)
+        updateRefreshUI()
         let c = config
         Task {
             let res = await result { try await AntigravityProvider.fetch(c) }
             apply(res, name: "Google")
             persistCache()
             refreshingGoogle = false
+            updateRefreshUI()
             updateIcon()
             refreshPopoverContent()
+        }
+    }
+
+    private func updateRefreshUI() {
+        footerRowView?.setRefreshing(refreshing)
+        if let btn = saveButton {
+            btn.isEnabled = !refreshing
+            btn.title = refreshing ? "Refreshing…" : "Save & Refresh"
+        }
+        if !refreshing && settingsMessage?.stringValue == "Saved. Refreshing…" {
+            settingsMessage?.textColor = .secondaryLabelColor
+            settingsMessage?.stringValue = "Updated."
         }
     }
 
@@ -574,7 +600,7 @@ private final class FooterRowView: NSView {
 
     private func headerTimeStatus(for providerKey: String) -> (String, Bool) {
         guard let s = snapshots[providerKey] else { return ("", false) }
-        let maxAge = providerKey == "Codex" ? TimeInterval(config.codexRefreshSeconds * 2) : TimeInterval(config.agyRefreshSeconds * 2)
+        let maxAge = TimeInterval(config.refreshSeconds * 2)
         let stale = errors[providerKey] != nil || Date().timeIntervalSince(s.captured) > maxAge
         let rel = Parse.relativeTime(s.captured)
         return (stale ? "Stale · \(rel)" : rel, stale)
@@ -594,66 +620,75 @@ private final class FooterRowView: NSView {
         resetUpdates.removeAll(keepingCapacity: true)
 
         // 1. Codex
-        let (codexTime, codexStale) = headerTimeStatus(for: "Codex")
-        let codexHeader = SectionHeaderView(title: "Codex", rightText: codexTime, stale: codexStale)
-        headerUpdates.append((codexHeader, "Codex"))
-        rows.append(codexHeader)
+        if config.codexEnabled {
+            let (codexTime, codexStale) = headerTimeStatus(for: "Codex")
+            let codexHeader = SectionHeaderView(title: "Codex", rightText: codexTime, stale: codexStale)
+            headerUpdates.append((codexHeader, "Codex"))
+            rows.append(codexHeader)
 
-        if let s = snapshots["Codex"] {
-            for r in sortedRows(s.rows) {
-                let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
-                resetUpdates.append((rowView, r))
-                rows.append(rowView)
-            }
-            if let note = s.note { rows.append(StatusTextView(text: note)) }
-        } else {
-            rows.append(StatusTextView(text: "No quota data yet"))
-        }
-        if let e = errors["Codex"] { rows.append(StatusTextView(text: e, isError: true)) }
-        rows.append(SeparatorRowView())
-
-        // 2. Gemini
-        let googleSnapshot = snapshots["Google"]
-        let (googleTime, googleStale) = headerTimeStatus(for: "Google")
-
-        let geminiHeader = SectionHeaderView(title: "Gemini", rightText: googleTime, stale: googleStale)
-        headerUpdates.append((geminiHeader, "Google"))
-        rows.append(geminiHeader)
-
-        if let s = googleSnapshot {
-            let geminiRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Gemini" })
-            if geminiRows.isEmpty {
-                rows.append(StatusTextView(text: "Limits unavailable"))
-            } else {
-                for r in geminiRows {
+            if let s = snapshots["Codex"] {
+                for r in sortedRows(s.rows) {
                     let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
                     resetUpdates.append((rowView, r))
                     rows.append(rowView)
                 }
-            }
-        } else {
-            rows.append(StatusTextView(text: "No quota data yet"))
-        }
-        rows.append(SeparatorRowView())
-
-        // 3. Claude + GPT (no refresh time on header, no reset time on rows)
-        rows.append(SectionHeaderView(title: "Claude + GPT", rightText: "", stale: false))
-
-        if let s = googleSnapshot {
-            let claudeRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Claude + GPT" })
-            if claudeRows.isEmpty {
-                rows.append(StatusTextView(text: "Limits unavailable"))
+                if let note = s.note { rows.append(StatusTextView(text: note)) }
             } else {
-                for r in claudeRows {
-                    rows.append(QuotaRowView(row: r, config: config, showReset: false))
-                }
+                rows.append(StatusTextView(text: "No quota data yet"))
             }
-            if let note = s.note { rows.append(StatusTextView(text: note)) }
-        } else {
-            rows.append(StatusTextView(text: "No quota data yet"))
+            if let e = errors["Codex"] { rows.append(StatusTextView(text: e, isError: true)) }
+            rows.append(SeparatorRowView())
         }
-        if let e = errors["Google"] { rows.append(StatusTextView(text: e, isError: true)) }
-        rows.append(SeparatorRowView())
+
+        // 2. Gemini & 3. Claude + GPT (Antigravity)
+        if config.agyEnabled {
+            let googleSnapshot = snapshots["Google"]
+            let (googleTime, googleStale) = headerTimeStatus(for: "Google")
+
+            let geminiHeader = SectionHeaderView(title: "Gemini", rightText: googleTime, stale: googleStale)
+            headerUpdates.append((geminiHeader, "Google"))
+            rows.append(geminiHeader)
+
+            if let s = googleSnapshot {
+                let geminiRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Gemini" })
+                if geminiRows.isEmpty {
+                    rows.append(StatusTextView(text: "Limits unavailable"))
+                } else {
+                    for r in geminiRows {
+                        let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                        resetUpdates.append((rowView, r))
+                        rows.append(rowView)
+                    }
+                }
+            } else {
+                rows.append(StatusTextView(text: "No quota data yet"))
+            }
+            rows.append(SeparatorRowView())
+
+            // 3. Claude + GPT (no refresh time on header, no reset time on rows)
+            rows.append(SectionHeaderView(title: "Claude + GPT", rightText: "", stale: false))
+
+            if let s = googleSnapshot {
+                let claudeRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Claude + GPT" })
+                if claudeRows.isEmpty {
+                    rows.append(StatusTextView(text: "Limits unavailable"))
+                } else {
+                    for r in claudeRows {
+                        rows.append(QuotaRowView(row: r, config: config, showReset: false))
+                    }
+                }
+                if let note = s.note { rows.append(StatusTextView(text: note)) }
+            } else {
+                rows.append(StatusTextView(text: "No quota data yet"))
+            }
+            if let e = errors["Google"] { rows.append(StatusTextView(text: e, isError: true)) }
+            rows.append(SeparatorRowView())
+        }
+
+        if !config.codexEnabled && !config.agyEnabled {
+            rows.append(StatusTextView(text: "No sources enabled in Settings"))
+            rows.append(SeparatorRowView())
+        }
 
         for key in errors.keys.sorted() where key != "Codex" && key != "Google" {
             rows.append(StatusTextView(text: errors[key]!, isError: true))
@@ -756,22 +791,45 @@ private final class FooterRowView: NSView {
         return false
     }
 
+    private func activateRegularWindow(_ w: NSWindow) {
+        let wasAccessory = NSApp.activationPolicy() != .regular
+        if wasAccessory {
+            NSApp.setActivationPolicy(.regular)
+        }
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(nil)
+        if wasAccessory {
+            // Yield briefly to Dock so WindowServer/MenuBarServer/Cmd+Tab register a fresh regular activation.
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.activate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak w] in
+                guard let self, let w, self.window === w, w.isVisible else { return }
+                NSApp.activate()
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(nil)
+            }
+        } else {
+            NSApp.activate()
+        }
+    }
+
     @objc func showSettings() {
         popover?.performClose(nil)
         if let window {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            activateRegularWindow(window)
             return
         }
 
-        let windowWidth: CGFloat = 440
+        let windowWidth: CGFloat = 330
         let fieldWidth: CGFloat = windowWidth - 44
+        let popupWidth: CGFloat = 145
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: 220), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let w = SettingsWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: 220), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "QuotaBar Settings"
         w.isReleasedWhenClosed = false
         w.appearance = resolvedAppearance(for: config.theme)
         w.delegate = self
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.standardWindowButton(.zoomButton)?.isHidden = true
 
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -779,40 +837,102 @@ private final class FooterRowView: NSView {
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        func addLabel(_ s: String, to target: NSStackView) {
-            let l = NSTextField(labelWithString: s)
-            l.font = .systemFont(ofSize: 12)
-            target.addArrangedSubview(l)
+        func makeInlineRow(title: String, control: NSView, minHeight: CGFloat = 24) -> NSView {
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 12)
+            label.translatesAutoresizingMaskIntoConstraints = false
+            control.translatesAutoresizingMaskIntoConstraints = false
+
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            row.addSubview(label)
+            row.addSubview(control)
+            NSLayoutConstraint.activate([
+                row.widthAnchor.constraint(equalToConstant: fieldWidth),
+                row.heightAnchor.constraint(greaterThanOrEqualToConstant: minHeight),
+                label.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                label.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                control.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                control.leadingAnchor.constraint(greaterThanOrEqualTo: label.trailingAnchor, constant: 8),
+                control.topAnchor.constraint(greaterThanOrEqualTo: row.topAnchor),
+                control.bottomAnchor.constraint(lessThanOrEqualTo: row.bottomAnchor)
+            ])
+            return row
         }
-        func addField(_ value: String, placeholder: String, to target: NSStackView) -> NSTextField {
+        func makeField(_ value: String, placeholder: String, toolTip: String) -> NSTextField {
             let f = NSTextField(string: value)
             f.placeholderString = placeholder
+            f.toolTip = toolTip
             f.translatesAutoresizingMaskIntoConstraints = false
-            target.addArrangedSubview(f)
             f.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
             return f
         }
+        func makeSourceSection(title: String, enabled: Bool, value: String, placeholder: String, toolTip: String) -> (NSStackView, NSSwitch, NSTextField) {
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.translatesAutoresizingMaskIntoConstraints = false
 
-        let start = NSButton(checkboxWithTitle: "Launch at Login", target: nil, action: nil)
+            let toggle = NSSwitch()
+            toggle.controlSize = .small
+            toggle.state = enabled ? .on : .off
+            toggle.target = self
+            toggle.action = #selector(sourceToggleChanged(_:))
+            toggle.translatesAutoresizingMaskIntoConstraints = false
+
+            let header = NSView()
+            header.translatesAutoresizingMaskIntoConstraints = false
+            header.addSubview(label)
+            header.addSubview(toggle)
+            NSLayoutConstraint.activate([
+                header.widthAnchor.constraint(equalToConstant: fieldWidth),
+                header.heightAnchor.constraint(greaterThanOrEqualToConstant: 20),
+                label.leadingAnchor.constraint(equalTo: header.leadingAnchor),
+                label.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+                toggle.trailingAnchor.constraint(equalTo: header.trailingAnchor),
+                toggle.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+                toggle.topAnchor.constraint(greaterThanOrEqualTo: header.topAnchor),
+                toggle.bottomAnchor.constraint(lessThanOrEqualTo: header.bottomAnchor)
+            ])
+
+            let field = makeField(value, placeholder: placeholder, toolTip: toolTip)
+            field.isHidden = !enabled
+
+            let section = NSStackView(views: [header, field])
+            section.orientation = .vertical
+            section.alignment = .leading
+            section.spacing = 6
+            section.translatesAutoresizingMaskIntoConstraints = false
+            return (section, toggle, field)
+        }
+
+        let start = NSButton(checkboxWithTitle: "Launch at Login", target: self, action: #selector(launchAtLoginChanged(_:)))
         start.state = config.launchAtLogin ? .on : .off
         startup = start
         stack.addArrangedSubview(start)
 
-        addLabel("Appearance", to: stack)
         let themeSeg = NSSegmentedControl(labels: AppTheme.allCases.map(\.displayName), trackingMode: .selectOne, target: self, action: #selector(themeSelectionChanged(_:)))
         themeSeg.selectedSegment = AppTheme.allCases.firstIndex(of: config.theme) ?? 0
-        themeSeg.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(themeSeg)
         themeControl = themeSeg
+        stack.addArrangedSubview(makeInlineRow(title: "Appearance", control: themeSeg))
 
-        addLabel("Menu bar gauge", to: stack)
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
         for src in IconSource.allCases { popup.addItem(withTitle: src.displayName) }
         if let idx = IconSource.allCases.firstIndex(of: config.iconSource) { popup.selectItem(at: idx) }
-        popup.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(popup)
-        popup.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        popup.target = self
+        popup.action = #selector(iconSourceChanged(_:))
+        popup.widthAnchor.constraint(equalToConstant: popupWidth).isActive = true
         iconSourcePopup = popup
+        stack.addArrangedSubview(makeInlineRow(title: "Menu bar", control: popup))
+
+        let refreshPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for mins in Config.allowedRefreshMinutes { refreshPopup.addItem(withTitle: "\(mins) minutes") }
+        if let idx = Config.allowedRefreshMinutes.firstIndex(of: config.refreshMinutes) { refreshPopup.selectItem(at: idx) }
+        refreshPopup.target = self
+        refreshPopup.action = #selector(refreshIntervalChanged(_:))
+        refreshPopup.widthAnchor.constraint(equalToConstant: popupWidth).isActive = true
+        refreshIntervalPopup = refreshPopup
+        stack.addArrangedSubview(makeInlineRow(title: "Auto refresh", control: refreshPopup))
 
         let sep = NSBox()
         sep.boxType = .separator
@@ -820,61 +940,45 @@ private final class FooterRowView: NSView {
         stack.addArrangedSubview(sep)
         sep.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
 
-        let disclosure = NSButton(frame: .zero)
-        disclosure.bezelStyle = .disclosure
-        disclosure.setButtonType(.pushOnPushOff)
-        disclosure.title = ""
-        disclosure.state = .off
-        disclosure.target = self
-        disclosure.action = #selector(toggleAdvancedSettings(_:))
-        advancedToggleButton = disclosure
+        let (codexSection, cSwitch, cField) = makeSourceSection(
+            title: "Codex",
+            enabled: config.codexEnabled,
+            value: config.codexAuthPath,
+            placeholder: "~/.codex/auth.json or CODEX_HOME",
+            toolTip: "Codex OAuth credentials (read-only)"
+        )
+        codexSwitch = cSwitch
+        authPath = cField
+        stack.addArrangedSubview(codexSection)
 
-        let advancedTitle = NSButton(title: "Advanced Settings", target: self, action: #selector(toggleAdvancedSettings(_:)))
-        advancedTitle.isBordered = false
-        advancedTitle.font = .systemFont(ofSize: 12, weight: .medium)
-        advancedTitle.contentTintColor = .labelColor
+        let (agySection, aSwitch, aField) = makeSourceSection(
+            title: "Antigravity",
+            enabled: config.agyEnabled,
+            value: config.agyPath,
+            placeholder: "Auto-detect (~/.local/bin/agy)",
+            toolTip: "Antigravity CLI path (agy)"
+        )
+        agySwitch = aSwitch
+        agyPath = aField
+        stack.addArrangedSubview(agySection)
 
-        let advancedHeader = NSStackView(views: [disclosure, advancedTitle])
-        advancedHeader.orientation = .horizontal
-        advancedHeader.alignment = .centerY
-        advancedHeader.spacing = 4
-        stack.addArrangedSubview(advancedHeader)
+        let saveBtn = NSButton(title: refreshing ? "Refreshing…" : "Save & Refresh", target: self, action: #selector(saveSettings))
+        saveBtn.isEnabled = !refreshing
+        saveButton = saveBtn
 
-        let adv = NSStackView()
-        adv.orientation = .vertical
-        adv.alignment = .leading
-        adv.spacing = 8
-        adv.translatesAutoresizingMaskIntoConstraints = false
-        adv.isHidden = true
-
-        addLabel("Codex OAuth credentials (read-only)", to: adv)
-        authPath = addField(config.codexAuthPath, placeholder: "~/.codex/auth.json or CODEX_HOME", to: adv)
-
-        addLabel("Antigravity CLI path (agy)", to: adv)
-        agyPath = addField(config.agyPath, placeholder: "Auto-detect (~/.local/bin/agy)", to: adv)
-
-        let p = NSButton(checkboxWithTitle: "Use local HTTP proxy instead of system proxy", target: nil, action: nil)
-        p.state = config.proxyMode == "localHTTP" ? .on : .off
-        adv.addArrangedSubview(p)
-        proxy = p
-
-        port = addField(String(config.proxyPort), placeholder: "6152 (127.0.0.1)", to: adv)
-
-        advancedStack = adv
-        stack.addArrangedSubview(adv)
-
-        let saveBtn = NSButton(title: "Save & Refresh", target: self, action: #selector(saveSettings))
         let msg = NSTextField(labelWithString: "")
         msg.font = .systemFont(ofSize: 11)
         msg.textColor = .secondaryLabelColor
         msg.lineBreakMode = .byTruncatingTail
         settingsMessage = msg
 
-        let actionRow = NSStackView(views: [saveBtn, msg])
-        actionRow.orientation = .horizontal
-        actionRow.alignment = .centerY
-        actionRow.spacing = 10
-        stack.addArrangedSubview(actionRow)
+        let actions = NSStackView(views: [saveBtn, msg])
+        actions.orientation = .horizontal
+        actions.alignment = .centerY
+        actions.spacing = 10
+        actions.isHidden = !config.codexEnabled && !config.agyEnabled
+        actionRow = actions
+        stack.addArrangedSubview(actions)
 
         let content = NSView()
         content.addSubview(stack)
@@ -889,29 +993,11 @@ private final class FooterRowView: NSView {
         w.setContentSize(NSSize(width: windowWidth, height: content.fittingSize.height))
         w.center()
         window = w
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        activateRegularWindow(w)
     }
 
-    @objc func themeSelectionChanged(_ sender: NSSegmentedControl) {
-        let idx = sender.selectedSegment
-        guard AppTheme.allCases.indices.contains(idx) else { return }
-        let selected = AppTheme.allCases[idx]
-        config.theme = selected
-        applyTheme(selected)
-        do {
-            try write(config, to: configURL)
-        } catch {
-            settingsMessage?.textColor = .systemOrange
-            settingsMessage?.stringValue = safe(error)
-        }
-    }
-
-    @objc func toggleAdvancedSettings(_ sender: AnyObject?) {
-        guard let adv = advancedStack, let w = window, let content = w.contentView else { return }
-        let expand = adv.isHidden
-        adv.isHidden = !expand
-        advancedToggleButton?.state = expand ? .on : .off
+    private func resizeSettingsWindow() {
+        guard let w = window, let content = w.contentView else { return }
         content.layoutSubtreeIfNeeded()
         let newContentSize = NSSize(width: w.contentLayoutRect.width, height: content.fittingSize.height)
         var frame = w.frameRect(forContentRect: NSRect(origin: .zero, size: newContentSize))
@@ -920,18 +1006,98 @@ private final class FooterRowView: NSView {
         w.setFrame(frame, display: true, animate: false)
     }
 
+    private func persistConfigSilently() {
+        do {
+            try write(config, to: configURL)
+        } catch {
+            settingsMessage?.textColor = .systemOrange
+            settingsMessage?.stringValue = safe(error)
+        }
+    }
+
+    @objc func launchAtLoginChanged(_ sender: NSButton) {
+        config.launchAtLogin = sender.state == .on
+        persistConfigSilently()
+        applyLaunchAtLogin()
+    }
+
+    @objc func themeSelectionChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard AppTheme.allCases.indices.contains(idx) else { return }
+        let selected = AppTheme.allCases[idx]
+        config.theme = selected
+        applyTheme(selected)
+        persistConfigSilently()
+    }
+
+    @objc func iconSourceChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard IconSource.allCases.indices.contains(idx) else { return }
+        config.iconSource = IconSource.allCases[idx]
+        persistConfigSilently()
+        updateIcon()
+    }
+
+    @objc func refreshIntervalChanged(_ sender: NSPopUpButton) {
+        let idx = sender.indexOfSelectedItem
+        guard Config.allowedRefreshMinutes.indices.contains(idx) else { return }
+        config.refreshMinutes = Config.allowedRefreshMinutes[idx]
+        persistConfigSilently()
+        rescheduleRefreshTimer()
+        updateIcon()
+        refreshPopoverContent()
+    }
+
+    @objc func sourceToggleChanged(_ sender: NSSwitch) {
+        let codexOn = codexSwitch?.state == .on
+        let agyOn = agySwitch?.state == .on
+        let codexJustEnabled = codexOn && !config.codexEnabled
+        let agyJustEnabled = agyOn && !config.agyEnabled
+
+        authPath?.isHidden = !codexOn
+        agyPath?.isHidden = !agyOn
+        actionRow?.isHidden = !codexOn && !agyOn
+        resizeSettingsWindow()
+
+        config.codexEnabled = codexOn
+        config.agyEnabled = agyOn
+        if !codexOn { errors.removeValue(forKey: "Codex") }
+        if !agyOn { errors.removeValue(forKey: "Google") }
+        persistConfigSilently()
+        updateIcon()
+        refreshPopoverContent()
+
+        if codexJustEnabled { refreshCodex() }
+        if agyJustEnabled { refreshAntigravity() }
+    }
+
+    private func applyLaunchAtLogin() {
+        do {
+            if config.launchAtLogin, SMAppService.mainApp.status == .notRegistered { try SMAppService.mainApp.register() }
+            if !config.launchAtLogin, SMAppService.mainApp.status != .notRegistered { try SMAppService.mainApp.unregister() }
+            errors.removeValue(forKey: "Startup")
+            if config.launchAtLogin, SMAppService.mainApp.status == .requiresApproval {
+                errors["Startup"] = "Login item requires approval in System Settings."
+            }
+        } catch {
+            errors["Startup"] = "Login item could not be changed. Check System Settings."
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         window = nil
         themeControl = nil
         iconSourcePopup = nil
-        advancedToggleButton = nil
-        advancedStack = nil
+        refreshIntervalPopup = nil
+        codexSwitch = nil
+        agySwitch = nil
         agyPath = nil
         authPath = nil
-        proxy = nil
-        port = nil
         startup = nil
+        saveButton = nil
+        actionRow = nil
         settingsMessage = nil
+        NSApp.setActivationPolicy(.accessory)
         applyTheme()
     }
 
@@ -944,31 +1110,25 @@ private final class FooterRowView: NSView {
         if let idx = iconSourcePopup?.indexOfSelectedItem, IconSource.allCases.indices.contains(idx) {
             next.iconSource = IconSource.allCases[idx]
         }
+        if let idx = refreshIntervalPopup?.indexOfSelectedItem, Config.allowedRefreshMinutes.indices.contains(idx) {
+            next.refreshMinutes = Config.allowedRefreshMinutes[idx]
+        }
+        next.codexEnabled = codexSwitch?.state == .on
+        next.agyEnabled = agySwitch?.state == .on
         next.codexAuthPath = authPath?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? config.codexAuthPath
         next.agyPath = agyPath?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? config.agyPath
-        next.proxyMode = proxy?.state == .on ? "localHTTP" : "system"
-        guard let number = Int(port?.stringValue ?? "6152"), (1...65535).contains(number) else {
-            throw Failure.message("Invalid proxy port")
-        }
-        next.proxyPort = number
         next.launchAtLogin = startup?.state == .on
         next.normalize()
         if next.agyPath != config.agyPath { snapshots.removeValue(forKey: "Google"); try write(snapshots, to: cacheURL) }
         if next.codexAuthPath != config.codexAuthPath { snapshots.removeValue(forKey: "Codex"); try write(snapshots, to: cacheURL) }
+        if !next.codexEnabled { errors.removeValue(forKey: "Codex") }
+        if !next.agyEnabled { errors.removeValue(forKey: "Google") }
         try write(next, to: configURL)
+        let intervalChanged = next.refreshMinutes != config.refreshMinutes
         config = next
+        if intervalChanged { rescheduleRefreshTimer() }
         applyTheme()
-        http = HTTP(config)
-        do {
-            if config.launchAtLogin, SMAppService.mainApp.status == .notRegistered { try SMAppService.mainApp.register() }
-            if !config.launchAtLogin, SMAppService.mainApp.status != .notRegistered { try SMAppService.mainApp.unregister() }
-            errors.removeValue(forKey: "Startup")
-            if config.launchAtLogin, SMAppService.mainApp.status == .requiresApproval {
-                errors["Startup"] = "Login item requires approval in System Settings."
-            }
-        } catch {
-            errors["Startup"] = "Login item could not be changed. Check System Settings."
-        }
+        applyLaunchAtLogin()
         updateIcon()
         refreshPopoverContent()
     }
@@ -977,8 +1137,12 @@ private final class FooterRowView: NSView {
         do {
             try save()
             settingsMessage?.textColor = .secondaryLabelColor
-            settingsMessage?.stringValue = "Saved. Refreshing…"
-            refreshAll()
+            if config.codexEnabled || config.agyEnabled {
+                settingsMessage?.stringValue = "Saved. Refreshing…"
+                refreshAll()
+            } else {
+                settingsMessage?.stringValue = "Saved."
+            }
         } catch {
             settingsMessage?.textColor = .systemOrange
             settingsMessage?.stringValue = safe(error)

@@ -6,13 +6,10 @@ final class NoRedirect: NSObject, URLSessionTaskDelegate {
 }
 final class HTTP {
     let session: URLSession
-    init(_ config: Config) {
+    init() {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil; c.httpCookieStorage = nil; c.urlCredentialStorage = nil; c.httpShouldSetCookies = false
         c.requestCachePolicy = .reloadIgnoringLocalCacheData; c.timeoutIntervalForRequest = 15; c.timeoutIntervalForResource = 25
-        if config.proxyMode == "localHTTP" {
-            c.connectionProxyDictionary = ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": config.proxyPort, "HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": config.proxyPort]
-        }
         session = URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
     }
     deinit { session.finishTasksAndInvalidate() }
@@ -65,11 +62,11 @@ enum AntigravityProvider {
         guard let executable = resolveExecutable(config.agyPath) else {
             throw Failure.message("agy CLI not found. Install agy or set its path in Settings.")
         }
-        let output = try await runUsage(executable: executable, config: config)
+        let output = try await runUsage(executable: executable)
         return try Parse.agyUsage(output)
     }
 
-    private static func runUsage(executable: String, config: Config) async throws -> Data {
+    private static func runUsage(executable: String) async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let proc = Process()
@@ -79,13 +76,7 @@ enum AntigravityProvider {
                 let outPipe = Pipe(), errPipe = Pipe()
                 proc.standardOutput = outPipe
                 proc.standardError = errPipe
-                var env = ProcessInfo.processInfo.environment
-                if config.proxyMode == "localHTTP" {
-                    let proxy = "http://127.0.0.1:\(config.proxyPort)"
-                    env["HTTP_PROXY"] = proxy; env["HTTPS_PROXY"] = proxy
-                    env["http_proxy"] = proxy; env["https_proxy"] = proxy
-                }
-                proc.environment = env
+                proc.environment = ProcessInfo.processInfo.environment
 
                 let lock = NSLock()
                 var timedOut = false
