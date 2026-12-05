@@ -13,6 +13,34 @@ private func alertColor(for level: QuotaLevel) -> NSColor {
     }
 }
 
+private let approachingResetColor = NSColor(name: nil) { appearance in
+    var resolved: NSColor = .secondaryLabelColor
+    appearance.performAsCurrentDrawingAppearance {
+        let base = NSColor.secondaryLabelColor.usingColorSpace(.sRGB) ?? .secondaryLabelColor
+        let green = NSColor.systemGreen.usingColorSpace(.sRGB) ?? .systemGreen
+        resolved = base.blended(withFraction: 0.48, of: green) ?? .systemGreen
+    }
+    return resolved
+}
+
+private func resetTextColor(for proximity: ResetProximity) -> NSColor {
+    switch proximity {
+    case .imminent: return .systemGreen
+    case .approaching: return approachingResetColor
+    case .normal: return .secondaryLabelColor
+    }
+}
+
+private func resetToolTip(for row: Quota, now: Date = Date()) -> String {
+    guard let reset = row.reset else { return "Reset unknown" }
+    guard reset.timeIntervalSince(now) > 0 else { return "Reset due" }
+    let countdown = Parse.countdown(reset, now: now)
+    if row.shortWindow == "1w" {
+        return "Resets in \(countdown)"
+    }
+    return "Resets at \(Parse.resetTime(reset)) (\(countdown))"
+}
+
 private func makeGaugeImage(percent: Double?, level: QuotaLevel) -> NSImage {
     let size = NSSize(width: 21, height: 21)
     let image = NSImage(size: size, flipped: false) { rect in
@@ -128,7 +156,18 @@ private final class SectionHeaderView: NSView {
 }
 
 private final class QuotaRowView: NSView {
-    init(row: Quota, config: Config, showReset: Bool) {
+    let resetLabel: NSTextField?
+
+    init(row: Quota, config: Config, showReset: Bool, now: Date = Date()) {
+        if showReset {
+            let reset = NSTextField(labelWithString: "")
+            reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            reset.alignment = .right
+            reset.frame = NSRect(x: 196, y: 3.5, width: 44, height: 15)
+            self.resetLabel = reset
+        } else {
+            self.resetLabel = nil
+        }
         super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 22))
 
         let level = QuotaLevel.forPercent(row.remaining, healthy: config.greenThreshold, warning: config.orangeThreshold)
@@ -151,17 +190,19 @@ private final class QuotaRowView: NSView {
         pct.frame = NSRect(x: 156, y: 3, width: 36, height: 16)
         addSubview(pct)
 
-        if showReset {
-            let resetText = row.shortWindow == "1w" ? Parse.weeklyResetTime(row.reset) : Parse.resetTime(row.reset)
-            let reset = NSTextField(labelWithString: resetText)
-            reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-            reset.textColor = .secondaryLabelColor
-            reset.alignment = .right
-            reset.frame = NSRect(x: 196, y: 3.5, width: 44, height: 15)
-            addSubview(reset)
+        if let resetLabel {
+            updateReset(for: row, now: now)
+            addSubview(resetLabel)
         }
     }
     required init?(coder: NSCoder) { nil }
+
+    func updateReset(for row: Quota, now: Date = Date()) {
+        guard let resetLabel else { return }
+        resetLabel.stringValue = row.shortWindow == "1w" ? Parse.weeklyResetTime(row.reset, now: now) : Parse.resetTime(row.reset)
+        resetLabel.textColor = resetTextColor(for: ResetProximity.forQuota(row, now: now))
+        resetLabel.toolTip = resetToolTip(for: row, now: now)
+    }
 }
 
 private final class StatusTextView: NSView {
@@ -299,6 +340,7 @@ private final class FooterRowView: NSView {
     var startup: NSButton?
     var settingsMessage: NSTextField?
     private var headerUpdates: [(SectionHeaderView, String)] = []
+    private var resetUpdates: [(QuotaRowView, Quota)] = []
     private var footerRowView: FooterRowView?
     private var keyMonitor: Any?
     var configURL: URL { directory.appendingPathComponent("config.json") }
@@ -491,15 +533,20 @@ private final class FooterRowView: NSView {
             keyMonitor = nil
         }
         headerUpdates.removeAll()
+        resetUpdates.removeAll()
         footerRowView = nil
         popover = nil
     }
 
     @objc func updateRelativeTimes(_ timer: Timer) {
+        let now = Date()
         for (header, providerKey) in headerUpdates {
             let (text, stale) = headerTimeStatus(for: providerKey)
             header.rightLabel.stringValue = text
             header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
+        }
+        for (rowView, row) in resetUpdates {
+            rowView.updateReset(for: row, now: now)
         }
     }
 
@@ -520,7 +567,9 @@ private final class FooterRowView: NSView {
 
     private func buildPanelView() -> NSView {
         var rows: [NSView] = []
+        let now = Date()
         headerUpdates.removeAll(keepingCapacity: true)
+        resetUpdates.removeAll(keepingCapacity: true)
 
         // 1. Codex
         let (codexTime, codexStale) = headerTimeStatus(for: "Codex")
@@ -530,7 +579,9 @@ private final class FooterRowView: NSView {
 
         if let s = snapshots["Codex"] {
             for r in sortedRows(s.rows) {
-                rows.append(QuotaRowView(row: r, config: config, showReset: true))
+                let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                resetUpdates.append((rowView, r))
+                rows.append(rowView)
             }
             if let note = s.note { rows.append(StatusTextView(text: note)) }
         } else {
@@ -553,7 +604,9 @@ private final class FooterRowView: NSView {
                 rows.append(StatusTextView(text: "Limits unavailable"))
             } else {
                 for r in geminiRows {
-                    rows.append(QuotaRowView(row: r, config: config, showReset: true))
+                    let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                    resetUpdates.append((rowView, r))
+                    rows.append(rowView)
                 }
             }
         } else {

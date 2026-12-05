@@ -34,6 +34,30 @@ public enum QuotaLevel: Equatable, Sendable {
     }
 }
 
+public enum ResetProximity: Equatable, Sendable {
+    case imminent
+    case approaching
+    case normal
+
+    public static func forQuota(_ row: Quota, now: Date = Date()) -> ResetProximity {
+        guard let reset = row.reset else { return .normal }
+        let seconds = reset.timeIntervalSince(now)
+        guard seconds > 0 else { return .normal }
+        switch row.shortWindow {
+        case "5h":
+            if seconds <= 3600 { return .imminent }
+            if seconds <= 7200 { return .approaching }
+            return .normal
+        case "1w":
+            if seconds <= 86400 { return .imminent }
+            if seconds <= 3 * 86400 { return .approaching }
+            return .normal
+        default:
+            return .normal
+        }
+    }
+}
+
 public struct Config: Codable, Sendable {
     public var codexRefreshSeconds = 600
     public var agyRefreshSeconds = 1800
@@ -234,9 +258,11 @@ public enum Parse {
     public static func weeklyResetTime(_ reset: Date?, now: Date = Date()) -> String {
         guard let reset else { return "--" }
         let seconds = reset.timeIntervalSince(now)
-        guard seconds > 0 else { return "0d 0h" }
+        guard seconds > 0 else { return "0m" }
         let m = Int(ceil(min(seconds, 315360000) / 60))
-        return "\(m / 1440)d \((m % 1440) / 60)h"
+        if m >= 1440 { return "\(m / 1440)d \((m % 1440) / 60)h" }
+        if m >= 60 { return "\(m / 60)h" }
+        return "\(m)m"
     }
     public static func relativeTime(_ date: Date, now: Date = Date()) -> String {
         let seconds = max(0, now.timeIntervalSince(date))

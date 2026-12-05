@@ -74,8 +74,9 @@ final class QuotaCoreTests: XCTestCase {
         XCTAssertEqual(Parse.resetTime(nil, timeZone: tz), "--:--")
 
         XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(2 * 86400 + 6 * 3600), now: n), "2d 6h")
-        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(5 * 3600), now: n), "0d 5h")
-        XCTAssertEqual(Parse.weeklyResetTime(n, now: n), "0d 0h")
+        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(5 * 3600), now: n), "5h")
+        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(45 * 60), now: n), "45m")
+        XCTAssertEqual(Parse.weeklyResetTime(n, now: n), "0m")
         XCTAssertEqual(Parse.weeklyResetTime(nil, now: n), "--")
 
         XCTAssertEqual(Parse.relativeTime(n.addingTimeInterval(-30), now: n), "just now")
@@ -112,6 +113,35 @@ final class QuotaCoreTests: XCTestCase {
         XCTAssertEqual(QuotaLevel.forPercent(30), .warning)
         XCTAssertEqual(QuotaLevel.forPercent(29.9), .critical)
         XCTAssertEqual(QuotaLevel.forPercent(nil), .unknown)
+    }
+
+    func testResetProximity() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func quota(_ window: String, offset: TimeInterval?) -> Quota {
+            Quota(id: window, family: "Codex", window: window, remaining: 50, reset: offset.map { now.addingTimeInterval($0) })
+        }
+
+        // 5h window: <= 1h imminent, <= 2h approaching, > 2h normal
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: nil), now: now), .normal)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 0), now: now), .normal)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: -60), now: now), .normal)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 60), now: now), .imminent)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 3600), now: now), .imminent)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 3601), now: now), .approaching)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 7200), now: now), .approaching)
+        XCTAssertEqual(ResetProximity.forQuota(quota("5h", offset: 7201), now: now), .normal)
+
+        // 1w window: <= 1d imminent, <= 3d approaching, > 3d normal
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: nil), now: now), .normal)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 0), now: now), .normal)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 3600), now: now), .imminent)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 86400), now: now), .imminent)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 86401), now: now), .approaching)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 3 * 86400), now: now), .approaching)
+        XCTAssertEqual(ResetProximity.forQuota(quota("1w", offset: 3 * 86400 + 1), now: now), .normal)
+
+        // Other windows stay normal
+        XCTAssertEqual(ResetProximity.forQuota(quota("Primary", offset: 600), now: now), .normal)
     }
 
     func testConfigDefaultsAndMigration() throws {
