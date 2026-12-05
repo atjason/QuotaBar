@@ -1,0 +1,274 @@
+import Foundation
+import CoreFoundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+public enum IconSource: String, Codable, CaseIterable, Sendable {
+    case combined
+    case codex
+    case gemini
+
+    public var displayName: String {
+        switch self {
+        case .combined: return "Combined (Average 5h)"
+        case .codex: return "Codex (5h)"
+        case .gemini: return "Gemini (5h)"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = IconSource(rawValue: raw) ?? .combined
+    }
+}
+
+public enum QuotaLevel: Equatable, Sendable {
+    case healthy, warning, critical, unknown
+
+    public static func forPercent(_ value: Double?, healthy: Double = 70, warning: Double = 30) -> QuotaLevel {
+        guard let value else { return .unknown }
+        if value >= healthy { return .healthy }
+        if value >= warning { return .warning }
+        return .critical
+    }
+}
+
+public struct Config: Codable, Sendable {
+    public var codexRefreshSeconds = 600
+    public var agyRefreshSeconds = 1800
+    public var greenThreshold = 70.0
+    public var orangeThreshold = 30.0
+    public var iconSource: IconSource = .combined
+    public var launchAtLogin = true
+    public var proxyMode = "system"
+    public var proxyPort = 6152
+    public var codexAuthPath = ""
+    public var agyPath = ""
+    public init() {}
+    enum CodingKeys: String, CodingKey {
+        case codexRefreshSeconds, agyRefreshSeconds, greenThreshold, orangeThreshold, iconSource
+        case launchAtLogin, proxyMode, proxyPort, codexAuthPath, agyPath
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        codexRefreshSeconds = try c.decodeIfPresent(Int.self, forKey: .codexRefreshSeconds) ?? 600
+        agyRefreshSeconds = try c.decodeIfPresent(Int.self, forKey: .agyRefreshSeconds) ?? 1800
+        greenThreshold = try c.decodeIfPresent(Double.self, forKey: .greenThreshold) ?? 70.0
+        orangeThreshold = try c.decodeIfPresent(Double.self, forKey: .orangeThreshold) ?? 30.0
+        iconSource = try c.decodeIfPresent(IconSource.self, forKey: .iconSource) ?? .combined
+        launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
+        proxyMode = try c.decodeIfPresent(String.self, forKey: .proxyMode) ?? "system"
+        proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort) ?? 6152
+        codexAuthPath = try c.decodeIfPresent(String.self, forKey: .codexAuthPath) ?? ""
+        agyPath = try c.decodeIfPresent(String.self, forKey: .agyPath) ?? ""
+    }
+    public mutating func normalize() {
+        codexRefreshSeconds = 600
+        agyRefreshSeconds = 1800
+        greenThreshold = min(100, max(0, greenThreshold))
+        orangeThreshold = min(greenThreshold, max(0, orangeThreshold))
+        if !(1...65535).contains(proxyPort) { proxyPort = 6152 }
+        if proxyMode != "localHTTP" { proxyMode = "system" }
+    }
+}
+public struct Quota: Codable, Equatable, Sendable {
+    public let id: String
+    public let family: String
+    public let window: String
+    public let remaining: Double?
+    public let reset: Date?
+    public let description: String?
+    public init(id: String, family: String, window: String, remaining: Double?, reset: Date?, description: String? = nil) {
+        self.id = id; self.family = family; self.window = window
+        self.remaining = remaining; self.reset = reset; self.description = description
+    }
+    public var shortWindow: String {
+        let w = window.lowercased()
+        if w == "5h" || w.contains("5-hour") || w.contains("5 hour") || w.contains("five") { return "5h" }
+        if w == "1w" || w.contains("weekly") || w.contains("7d") { return "1w" }
+        return window
+    }
+    public var isFiveHour: Bool {
+        shortWindow == "5h" || id.lowercased().contains("5h") || id == "primary_window"
+    }
+}
+public struct Snapshot: Codable, Sendable {
+    public let plan: String?
+    public let rows: [Quota]
+    public let captured: Date
+    public let note: String?
+    public init(plan: String?, rows: [Quota], captured: Date = Date(), note: String? = nil) {
+        self.plan = plan; self.rows = rows; self.captured = captured; self.note = note
+    }
+}
+public enum Failure: LocalizedError, Sendable {
+    case message(String), http(Int)
+    public var errorDescription: String? {
+        switch self { case .message(let s): return s; case .http(let n): return "HTTP \(n)" }
+    }
+}
+public enum Parse {
+    public static func object(_ data: Data) throws -> [String: Any] {
+        guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.message("Unexpected API response") }
+        return o
+    }
+    static func number(_ value: Any?) -> Double? {
+        guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        let d = n.doubleValue; return d.isFinite ? d : nil
+    }
+    static func fraction(_ value: Any?) -> Double? { guard let n = number(value), (0...1).contains(n) else { return nil }; return n * 100 }
+    public static func date(_ value: Any?) -> Date? {
+        if let n = number(value), n > 0 { return Date(timeIntervalSince1970: n) }
+        guard let s = value as? String else { return nil }
+        if let n = Double(s), n.isFinite, n > 0 { return Date(timeIntervalSince1970: n) }
+        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d.timeIntervalSince1970 > 0 ? d : nil }
+        f.formatOptions = [.withInternetDateTime]
+        if let d = f.date(from: s) { return d.timeIntervalSince1970 > 0 ? d : nil }
+        return nil
+    }
+    public static func codex(_ data: Data) throws -> Snapshot {
+        let o = try object(data), limits = o["rate_limit"] as? [String: Any] ?? [:]
+        let rows = [("primary_window", "Primary"), ("secondary_window", "Secondary")].compactMap { key, label -> Quota? in
+            guard let w = limits[key] as? [String: Any], let used = number(w["used_percent"]), (0...100).contains(used) else { return nil }
+            let seconds = number(w["limit_window_seconds"])
+            let name = seconds == 18000 ? "5h" : seconds == 604800 ? "1w" : label
+            let reset = date(w["reset_at"]) ?? number(w["reset_after_seconds"]).flatMap { $0 >= 0 ? Date().addingTimeInterval($0) : nil }
+            return Quota(id: key, family: "Codex", window: name, remaining: 100-used, reset: reset)
+        }
+        guard !rows.isEmpty else { throw Failure.message("Codex limits not available") }
+        return Snapshot(plan: o["plan_type"] as? String, rows: rows, note: rows.count < 2 ? "Partial quota response" : nil)
+    }
+    public static func group(_ id: String) -> String? {
+        let s = id.lowercased()
+        if s.contains("image") || s.contains("autocomplete") || s.contains("lite") { return nil }
+        if s.contains("claude") || s.contains("gpt") { return "Claude + GPT" }
+        if s.contains("gemini") { return "Gemini" }
+        return nil
+    }
+    static func windowName(cadence: String, id: String, label: String) -> String {
+        let key = cadence.isEmpty ? (id + " " + label).lowercased() : cadence.lowercased()
+        if key.contains("weekly") || key.contains("7d") { return "1w" }
+        if key.contains("5h") || key.contains("five") || key.contains("5 hour") { return "5h" }
+        return label
+    }
+    public static func agyUsage(_ data: Data) throws -> Snapshot {
+        let root = try object(data)
+        if let status = root["status"] as? String, status.uppercased() != "SUCCESS" {
+            throw Failure.message("agy usage returned status: \(status)")
+        }
+        let command = root["command"] as? [String: Any]
+        let payload = command?["data"] as? [String: Any] ?? root
+        let groups = payload["groups"] as? [[String: Any]] ?? []
+        var rows: [Quota] = []
+        for g in groups {
+            let title = g["name"] as? String ?? g["displayName"] as? String ?? g["groupId"] as? String ?? ""
+            for b in g["buckets"] as? [[String: Any]] ?? [] {
+                guard b["disabled"] as? Bool != true else { continue }
+                let id = b["id"] as? String ?? b["bucketId"] as? String ?? ""
+                guard let family = group(id) ?? group(title) else { continue }
+                let remaining = b["remaining"] as? [String: Any] ?? [:]
+                let p = fraction(b["remaining_fraction"] ?? remaining["remainingFraction"] ?? b["remainingFraction"])
+                // Missing fraction is unknown, never inferred to mean zero or full.
+                let label = b["name"] as? String ?? b["displayName"] as? String ?? "Quota"
+                let window = windowName(cadence: b["window"] as? String ?? "", id: id, label: label)
+                let distinct = family == "Gemini" && title.lowercased().contains("gemini") && title.lowercased() != "gemini models" && title.lowercased() != "gemini" ? title : family
+                let reset = date(b["reset_time"] ?? b["resetTime"] ?? remaining["resetTime"])
+                rows.append(Quota(id: id.isEmpty ? "\(title)-\(label)" : id, family: distinct, window: window, remaining: p, reset: reset, description: b["description"] as? String))
+            }
+        }
+        guard rows.contains(where: { $0.remaining != nil }) else { throw Failure.message("No measured Antigravity quota groups") }
+        let families = Set(rows.filter { $0.remaining != nil }.compactMap { group($0.family) })
+        let plan = payload["plan"] as? String ?? payload["tier"] as? String
+        return Snapshot(plan: plan, rows: rows, note: families.count < 2 ? "Partial quota response: one model family unavailable" : nil)
+    }
+    public static func summary(_ data: Data, plan: String?) throws -> Snapshot {
+        let root = try object(data), o = root["response"] as? [String: Any] ?? root
+        var rows: [Quota] = []
+        for g in o["groups"] as? [[String: Any]] ?? [] {
+            let title = g["displayName"] as? String ?? g["groupId"] as? String ?? ""
+            for b in g["buckets"] as? [[String: Any]] ?? [] {
+                guard b["disabled"] as? Bool != true else { continue }
+                let id = b["bucketId"] as? String ?? ""
+                guard let family = group(id) ?? group(title) else { continue }
+                let remaining = b["remaining"] as? [String: Any] ?? [:]
+                let p = fraction(remaining["remainingFraction"] ?? b["remainingFraction"])
+                // Missing fraction is unknown, never inferred to mean zero or full.
+                let label = b["displayName"] as? String ?? "Quota"
+                let window = windowName(cadence: b["window"] as? String ?? "", id: id, label: label)
+                let distinct = family == "Gemini" && title.lowercased().contains("gemini") && title.lowercased() != "gemini models" && title.lowercased() != "gemini" ? title : family
+                rows.append(Quota(id: id.isEmpty ? "\(title)-\(label)" : id, family: distinct, window: window, remaining: p, reset: date(b["resetTime"] ?? remaining["resetTime"]), description: b["description"] as? String))
+            }
+        }
+        guard rows.contains(where: { $0.remaining != nil }) else { throw Failure.message("No measured Google quota groups") }
+        let families = Set(rows.filter { $0.remaining != nil }.compactMap { group($0.family) })
+        return Snapshot(plan: plan, rows: rows, note: families.count < 2 ? "Partial quota response: one model family unavailable" : nil)
+    }
+    public static func buckets(_ data: Data, plan: String?) throws -> Snapshot {
+        let o = try object(data)
+        var rows: [Quota] = []
+        for b in o["buckets"] as? [[String: Any]] ?? [] {
+            guard let id = b["modelId"] as? String, let family = group(id), let p = fraction(b["remainingFraction"]) else { continue }
+            rows.append(Quota(id: id, family: family, window: id, remaining: p, reset: date(b["resetTime"])))
+        }
+        guard !rows.isEmpty else { throw Failure.message("Google quota limits not available") }
+        return Snapshot(plan: plan, rows: rows, note: "Model-level quota only; group windows not reported")
+    }
+    public static func countdown(_ reset: Date?, now: Date = Date()) -> String {
+        guard let reset else { return "Reset unknown" }
+        let seconds = reset.timeIntervalSince(now)
+        guard seconds > 0 else { return "Reset due" }
+        let m = Int(ceil(min(seconds, 315360000) / 60))
+        if m >= 1440 { return "\(m/1440)d \((m%1440)/60)h" }
+        if m >= 60 { return "\(m/60)h \(m%60)m" }; return "\(m)m"
+    }
+    public static func resetTime(_ reset: Date?, timeZone: TimeZone = .current) -> String {
+        guard let reset else { return "--:--" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = timeZone
+        f.dateFormat = "HH:mm"
+        return f.string(from: reset)
+    }
+    public static func weeklyResetTime(_ reset: Date?, now: Date = Date()) -> String {
+        guard let reset else { return "--" }
+        let seconds = reset.timeIntervalSince(now)
+        guard seconds > 0 else { return "0d 0h" }
+        let m = Int(ceil(min(seconds, 315360000) / 60))
+        return "\(m / 1440)d \((m % 1440) / 60)h"
+    }
+    public static func relativeTime(_ date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60))m ago" }
+        if seconds < 86400 { return "\(Int(seconds / 3600))h ago" }
+        return "\(Int(seconds / 86400))d ago"
+    }
+    public static func gaugeValue(source: IconSource, snapshots: [String: Snapshot], errors: [String: String], config: Config, now: Date = Date()) -> Double? {
+        func fresh(_ key: String, maxAge: TimeInterval) -> Snapshot? {
+            guard errors[key] == nil, let s = snapshots[key], now.timeIntervalSince(s.captured) <= maxAge else { return nil }
+            return s
+        }
+        let codex5h = fresh("Codex", maxAge: Double(config.codexRefreshSeconds * 2))?.rows.first(where: { $0.isFiveHour })?.remaining
+        let googleRows = fresh("Google", maxAge: Double(config.agyRefreshSeconds * 2))?.rows ?? []
+        let gemini5h = googleRows.first(where: { group($0.family) == "Gemini" && $0.isFiveHour })?.remaining
+        switch source {
+        case .codex: return codex5h
+        case .gemini: return gemini5h
+        case .combined:
+            let values = [codex5h, gemini5h].compactMap { $0 }
+            guard !values.isEmpty else { return nil }
+            return values.reduce(0, +) / Double(values.count)
+        }
+    }
+}
+public enum Requests {
+    public static func request(_ url: String, token: String? = nil, body: [String: Any]? = nil) throws -> URLRequest {
+        guard let url = URL(string: url), url.scheme == "https" else { throw Failure.message("Invalid API URL") }
+        var r = URLRequest(url: url, timeoutInterval: 15); r.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let body { r.httpMethod = "POST"; r.httpBody = try JSONSerialization.data(withJSONObject: body); r.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        return r
+    }
+}
