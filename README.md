@@ -18,6 +18,7 @@ Built with pure **Swift + AppKit** — zero third-party dependencies, no WebView
 - **At-a-glance menu bar gauge**: Needle angle and color reflect remaining 5h quota (Combined average of Codex + Gemini, Codex, or Gemini).
 - **Clear quota breakdown**: `5h` and `1w` progress bars with color thresholds (green `>=70%`, orange `30%–69%`, red `<30%`), `HH:mm` reset time for `5h`, and `xd xh` countdown for `1w`.
 - **Smart refresh**: Periodic background refresh (Codex every 10 min, Antigravity every 30 min) plus manual **Refresh**, with in-flight request coalescing and stale-cache fallback on errors.
+- **Appearance & shortcuts**: Supports System, Light, and Dark modes. Press `R` to refresh, `S` to open Settings.
 
 ## Quick Start
 

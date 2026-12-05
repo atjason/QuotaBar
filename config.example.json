@@ -8,5 +8,6 @@
   "launchAtLogin": true,
   "orangeThreshold": 30,
   "proxyMode": "system",
-  "proxyPort": 6152
+  "proxyPort": 6152,
+  "theme": "system"
 }

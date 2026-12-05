@@ -154,14 +154,24 @@ final class QuotaCoreTests: XCTestCase {
         XCTAssertEqual(c.greenThreshold, 70)
         XCTAssertEqual(c.orangeThreshold, 30)
         XCTAssertEqual(c.iconSource, .combined)
+        XCTAssertEqual(c.theme, .system)
         XCTAssertEqual(c.proxyMode, "system")
 
-        let legacy = try JSONDecoder().decode(Config.self, from: data(#"{"codexAuthPath":"","googleClientID":"old-client","iconSource":"claude_gpt","proxyMode":"system","proxyPort":6152,"warningPercent":20,"criticalPercent":10}"#))
+        let legacy = try JSONDecoder().decode(Config.self, from: data(#"{"codexAuthPath":"","googleClientID":"old-client","iconSource":"claude_gpt","theme":"sepia","proxyMode":"system","proxyPort":6152,"warningPercent":20,"criticalPercent":10}"#))
         XCTAssertEqual(legacy.agyPath, "")
         XCTAssertEqual(legacy.codexRefreshSeconds, 600)
         XCTAssertEqual(legacy.agyRefreshSeconds, 1800)
         XCTAssertEqual(legacy.greenThreshold, 70)
         XCTAssertEqual(legacy.orangeThreshold, 30)
         XCTAssertEqual(legacy.iconSource, .combined)
+        XCTAssertEqual(legacy.theme, .system)
+
+        for theme in AppTheme.allCases {
+            var cfg = Config()
+            cfg.theme = theme
+            let encoded = try JSONEncoder().encode(cfg)
+            let decoded = try JSONDecoder().decode(Config.self, from: encoded)
+            XCTAssertEqual(decoded.theme, theme)
+        }
     }
 }

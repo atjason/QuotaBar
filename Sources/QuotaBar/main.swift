@@ -44,7 +44,7 @@ private func resetToolTip(for row: Quota, now: Date = Date()) -> String {
 private func makeGaugeImage(percent: Double?, level: QuotaLevel) -> NSImage {
     let size = NSSize(width: 21, height: 21)
     let image = NSImage(size: size, flipped: false) { rect in
-        let center = CGPoint(x: rect.midX, y: rect.midY - 2.1)
+        let center = CGPoint(x: rect.midX, y: rect.midY - 1.1)
         let radius: CGFloat = 7.9
         let startDeg: CGFloat = 210.0
         let sweepDeg: CGFloat = 240.0
@@ -289,7 +289,7 @@ private final class FooterRowView: NSView {
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
         settings.imagePosition = .imageOnly
         settings.contentTintColor = .secondaryLabelColor
-        settings.toolTip = "Settings"
+        settings.toolTip = "Settings (S)"
 
         let quit = NSButton(frame: NSRect(x: quitX, y: 2, width: iconSize, height: iconSize))
         quit.title = ""
@@ -299,9 +299,9 @@ private final class FooterRowView: NSView {
         quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: "Quit")
         quit.imagePosition = .imageOnly
         quit.contentTintColor = .secondaryLabelColor
-        quit.toolTip = "Quit"
+        quit.toolTip = "Quit (⌘Q)"
 
-        super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 26))
+        super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 28))
         addSubview(refresh)
         addSubview(settings)
         addSubview(quit)
@@ -332,7 +332,10 @@ private final class FooterRowView: NSView {
     var agyTimer: Timer?
     var displayTimer: Timer?
     var window: NSWindow?
+    var themeControl: NSSegmentedControl?
     var iconSourcePopup: NSPopUpButton?
+    var advancedToggleButton: NSButton?
+    var advancedStack: NSStackView?
     var agyPath: NSTextField?
     var authPath: NSTextField?
     var proxy: NSButton?
@@ -359,6 +362,7 @@ private final class FooterRowView: NSView {
         }
         config.normalize()
         http = HTTP(config)
+        setupMainMenu()
         if let d = try? Data(contentsOf: cacheURL), let s = try? JSONDecoder().decode([String: Snapshot].self, from: d) {
             snapshots = s
             for key in s.keys { errors[key] = "Cached data; awaiting refresh" }
@@ -480,6 +484,7 @@ private final class FooterRowView: NSView {
         let value = Parse.gaugeValue(source: config.iconSource, snapshots: snapshots, errors: errors, config: config)
         let level = QuotaLevel.forPercent(value, healthy: config.greenThreshold, warning: config.orangeThreshold)
         status.button?.image = makeGaugeImage(percent: value, level: level)
+        status.button?.needsDisplay = true
         if let value {
             status.button?.toolTip = String(format: "QuotaBar — %@: %.0f%%", config.iconSource.displayName, value)
         } else {
@@ -496,15 +501,20 @@ private final class FooterRowView: NSView {
         let pop = NSPopover()
         pop.behavior = .transient
         pop.animates = false
+        let popAppearance = resolvedPopoverAppearance(for: config.theme)
+        pop.appearance = popAppearance
         pop.delegate = self
 
         let vc = NSViewController()
-        vc.view = buildPanelView()
+        let panelView = buildPanelView()
+        panelView.appearance = popAppearance
+        vc.view = panelView
         pop.contentViewController = vc
-        pop.contentSize = vc.view.frame.size
+        pop.contentSize = panelView.frame.size
         popover = pop
 
         pop.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        vc.view.window?.appearance = popAppearance
         NSApp.activate(ignoringOtherApps: true)
         vc.view.window?.makeKey()
 
@@ -516,9 +526,21 @@ private final class FooterRowView: NSView {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.popover?.isShown == true else { return event }
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if mods.subtracting([.shift, .capsLock]).isEmpty,
-               event.charactersIgnoringModifiers?.lowercased() == "r" {
-                self.refreshNow()
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if mods.subtracting([.shift, .capsLock]).isEmpty {
+                switch key {
+                case "r":
+                    self.refreshNow()
+                    return nil
+                case "s":
+                    self.showSettings()
+                    return nil
+                default:
+                    break
+                }
+            }
+            if mods.subtracting(.capsLock) == .command, key == "q" {
+                self.quit()
                 return nil
             }
             return event
@@ -662,9 +684,42 @@ private final class FooterRowView: NSView {
 
     private func refreshPopoverContent() {
         guard let popover, popover.isShown, let vc = popover.contentViewController else { return }
+        let popAppearance = resolvedPopoverAppearance(for: config.theme)
         let newView = buildPanelView()
+        newView.appearance = popAppearance
         vc.view = newView
+        popover.appearance = popAppearance
+        vc.view.window?.appearance = popAppearance
         popover.contentSize = newView.frame.size
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        let quitItem = NSMenuItem(title: "Quit QuotaBar", action: #selector(quit), keyEquivalent: "q")
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     @objc func quit() {
@@ -672,71 +727,154 @@ private final class FooterRowView: NSView {
         NSApp.terminate(nil)
     }
 
+    private func resolvedAppearance(for theme: AppTheme) -> NSAppearance? {
+        switch theme {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func resolvedPopoverAppearance(for theme: AppTheme) -> NSAppearance? {
+        resolvedAppearance(for: theme) ?? NSApp.effectiveAppearance
+    }
+
+    private func applyTheme(_ theme: AppTheme? = nil) {
+        let target = theme ?? config.theme
+        window?.appearance = resolvedAppearance(for: target)
+        let popAppearance = resolvedPopoverAppearance(for: target)
+        popover?.appearance = popAppearance
+        popover?.contentViewController?.view.appearance = popAppearance
+        popover?.contentViewController?.view.window?.appearance = popAppearance
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            return true
+        }
+        return false
+    }
+
     @objc func showSettings() {
         popover?.performClose(nil)
-        if let window { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 484, height: 280), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        if let window {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let windowWidth: CGFloat = 440
+        let fieldWidth: CGFloat = windowWidth - 44
+
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: 220), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "QuotaBar Settings"
         w.isReleasedWhenClosed = false
+        w.appearance = resolvedAppearance(for: config.theme)
         w.delegate = self
 
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 9
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        func label(_ s: String) {
+        func addLabel(_ s: String, to target: NSStackView) {
             let l = NSTextField(labelWithString: s)
             l.font = .systemFont(ofSize: 12)
-            stack.addArrangedSubview(l)
+            target.addArrangedSubview(l)
         }
-        func field(_ value: String, placeholder: String) -> NSTextField {
+        func addField(_ value: String, placeholder: String, to target: NSStackView) -> NSTextField {
             let f = NSTextField(string: value)
             f.placeholderString = placeholder
             f.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(f)
-            f.widthAnchor.constraint(equalToConstant: 440).isActive = true
+            target.addArrangedSubview(f)
+            f.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
             return f
         }
-
-        label("Menu bar gauge source (5h quota)")
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        for src in IconSource.allCases { popup.addItem(withTitle: src.displayName) }
-        if let idx = IconSource.allCases.firstIndex(of: config.iconSource) { popup.selectItem(at: idx) }
-        popup.translatesAutoresizingMaskIntoConstraints = false
-        stack.addArrangedSubview(popup)
-        popup.widthAnchor.constraint(equalToConstant: 260).isActive = true
-        iconSourcePopup = popup
-
-        label("Codex OAuth credentials (read-only)")
-        authPath = field(config.codexAuthPath, placeholder: "~/.codex/auth.json or CODEX_HOME")
-
-        label("Antigravity CLI path (agy)")
-        agyPath = field(config.agyPath, placeholder: "Auto-detect (~/.local/bin/agy)")
-
-        let p = NSButton(checkboxWithTitle: "Use local HTTP proxy instead of system proxy", target: nil, action: nil)
-        p.state = config.proxyMode == "localHTTP" ? .on : .off
-        stack.addArrangedSubview(p)
-        proxy = p
-
-        port = field(String(config.proxyPort), placeholder: "6152 (127.0.0.1)")
 
         let start = NSButton(checkboxWithTitle: "Launch at Login", target: nil, action: nil)
         start.state = config.launchAtLogin ? .on : .off
         startup = start
         stack.addArrangedSubview(start)
 
-        let saveBtn = NSButton(title: "Save & Refresh", target: self, action: #selector(saveSettings))
-        stack.addArrangedSubview(saveBtn)
+        addLabel("Appearance", to: stack)
+        let themeSeg = NSSegmentedControl(labels: AppTheme.allCases.map(\.displayName), trackingMode: .selectOne, target: self, action: #selector(themeSelectionChanged(_:)))
+        themeSeg.selectedSegment = AppTheme.allCases.firstIndex(of: config.theme) ?? 0
+        themeSeg.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(themeSeg)
+        themeControl = themeSeg
 
-        let msg = NSTextField(wrappingLabelWithString: "Background refresh: Codex every 10m, Antigravity every 30m. Uses local agy usage --json.")
-        msg.maximumNumberOfLines = 4
+        addLabel("Menu bar gauge", to: stack)
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        for src in IconSource.allCases { popup.addItem(withTitle: src.displayName) }
+        if let idx = IconSource.allCases.firstIndex(of: config.iconSource) { popup.selectItem(at: idx) }
+        popup.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(popup)
+        popup.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        iconSourcePopup = popup
+
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(sep)
+        sep.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
+
+        let disclosure = NSButton(frame: .zero)
+        disclosure.bezelStyle = .disclosure
+        disclosure.setButtonType(.pushOnPushOff)
+        disclosure.title = ""
+        disclosure.state = .off
+        disclosure.target = self
+        disclosure.action = #selector(toggleAdvancedSettings(_:))
+        advancedToggleButton = disclosure
+
+        let advancedTitle = NSButton(title: "Advanced Settings", target: self, action: #selector(toggleAdvancedSettings(_:)))
+        advancedTitle.isBordered = false
+        advancedTitle.font = .systemFont(ofSize: 12, weight: .medium)
+        advancedTitle.contentTintColor = .labelColor
+
+        let advancedHeader = NSStackView(views: [disclosure, advancedTitle])
+        advancedHeader.orientation = .horizontal
+        advancedHeader.alignment = .centerY
+        advancedHeader.spacing = 4
+        stack.addArrangedSubview(advancedHeader)
+
+        let adv = NSStackView()
+        adv.orientation = .vertical
+        adv.alignment = .leading
+        adv.spacing = 8
+        adv.translatesAutoresizingMaskIntoConstraints = false
+        adv.isHidden = true
+
+        addLabel("Codex OAuth credentials (read-only)", to: adv)
+        authPath = addField(config.codexAuthPath, placeholder: "~/.codex/auth.json or CODEX_HOME", to: adv)
+
+        addLabel("Antigravity CLI path (agy)", to: adv)
+        agyPath = addField(config.agyPath, placeholder: "Auto-detect (~/.local/bin/agy)", to: adv)
+
+        let p = NSButton(checkboxWithTitle: "Use local HTTP proxy instead of system proxy", target: nil, action: nil)
+        p.state = config.proxyMode == "localHTTP" ? .on : .off
+        adv.addArrangedSubview(p)
+        proxy = p
+
+        port = addField(String(config.proxyPort), placeholder: "6152 (127.0.0.1)", to: adv)
+
+        advancedStack = adv
+        stack.addArrangedSubview(adv)
+
+        let saveBtn = NSButton(title: "Save & Refresh", target: self, action: #selector(saveSettings))
+        let msg = NSTextField(labelWithString: "")
         msg.font = .systemFont(ofSize: 11)
         msg.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(msg)
-        msg.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        msg.lineBreakMode = .byTruncatingTail
         settingsMessage = msg
+
+        let actionRow = NSStackView(views: [saveBtn, msg])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 10
+        stack.addArrangedSubview(actionRow)
 
         let content = NSView()
         content.addSubview(stack)
@@ -748,27 +886,61 @@ private final class FooterRowView: NSView {
         ])
         w.contentView = content
         content.layoutSubtreeIfNeeded()
-        w.setContentSize(NSSize(width: 484, height: content.fittingSize.height))
+        w.setContentSize(NSSize(width: windowWidth, height: content.fittingSize.height))
         w.center()
         window = w
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc func themeSelectionChanged(_ sender: NSSegmentedControl) {
+        let idx = sender.selectedSegment
+        guard AppTheme.allCases.indices.contains(idx) else { return }
+        let selected = AppTheme.allCases[idx]
+        config.theme = selected
+        applyTheme(selected)
+        do {
+            try write(config, to: configURL)
+        } catch {
+            settingsMessage?.textColor = .systemOrange
+            settingsMessage?.stringValue = safe(error)
+        }
+    }
+
+    @objc func toggleAdvancedSettings(_ sender: AnyObject?) {
+        guard let adv = advancedStack, let w = window, let content = w.contentView else { return }
+        let expand = adv.isHidden
+        adv.isHidden = !expand
+        advancedToggleButton?.state = expand ? .on : .off
+        content.layoutSubtreeIfNeeded()
+        let newContentSize = NSSize(width: w.contentLayoutRect.width, height: content.fittingSize.height)
+        var frame = w.frameRect(forContentRect: NSRect(origin: .zero, size: newContentSize))
+        frame.origin.x = w.frame.origin.x
+        frame.origin.y = w.frame.maxY - frame.height
+        w.setFrame(frame, display: true, animate: false)
+    }
+
     func windowWillClose(_ notification: Notification) {
         window = nil
+        themeControl = nil
         iconSourcePopup = nil
+        advancedToggleButton = nil
+        advancedStack = nil
         agyPath = nil
         authPath = nil
         proxy = nil
         port = nil
         startup = nil
         settingsMessage = nil
+        applyTheme()
     }
 
     func save() throws {
         guard !refreshing else { throw Failure.message("Wait for the current refresh to finish.") }
         var next = config
+        if let idx = themeControl?.selectedSegment, AppTheme.allCases.indices.contains(idx) {
+            next.theme = AppTheme.allCases[idx]
+        }
         if let idx = iconSourcePopup?.indexOfSelectedItem, IconSource.allCases.indices.contains(idx) {
             next.iconSource = IconSource.allCases[idx]
         }
@@ -785,6 +957,7 @@ private final class FooterRowView: NSView {
         if next.codexAuthPath != config.codexAuthPath { snapshots.removeValue(forKey: "Codex"); try write(snapshots, to: cacheURL) }
         try write(next, to: configURL)
         config = next
+        applyTheme()
         http = HTTP(config)
         do {
             if config.launchAtLogin, SMAppService.mainApp.status == .notRegistered { try SMAppService.mainApp.register() }
@@ -803,9 +976,11 @@ private final class FooterRowView: NSView {
     @objc func saveSettings() {
         do {
             try save()
+            settingsMessage?.textColor = .secondaryLabelColor
             settingsMessage?.stringValue = "Saved. Refreshing…"
             refreshAll()
         } catch {
+            settingsMessage?.textColor = .systemOrange
             settingsMessage?.stringValue = safe(error)
         }
     }

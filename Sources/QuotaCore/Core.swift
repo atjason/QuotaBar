@@ -23,6 +23,25 @@ public enum IconSource: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum AppTheme: String, Codable, CaseIterable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AppTheme(rawValue: raw) ?? .system
+    }
+}
+
 public enum QuotaLevel: Equatable, Sendable {
     case healthy, warning, critical, unknown
 
@@ -64,6 +83,7 @@ public struct Config: Codable, Sendable {
     public var greenThreshold = 70.0
     public var orangeThreshold = 30.0
     public var iconSource: IconSource = .combined
+    public var theme: AppTheme = .system
     public var launchAtLogin = true
     public var proxyMode = "system"
     public var proxyPort = 6152
@@ -71,7 +91,7 @@ public struct Config: Codable, Sendable {
     public var agyPath = ""
     public init() {}
     enum CodingKeys: String, CodingKey {
-        case codexRefreshSeconds, agyRefreshSeconds, greenThreshold, orangeThreshold, iconSource
+        case codexRefreshSeconds, agyRefreshSeconds, greenThreshold, orangeThreshold, iconSource, theme
         case launchAtLogin, proxyMode, proxyPort, codexAuthPath, agyPath
     }
     public init(from decoder: Decoder) throws {
@@ -81,6 +101,7 @@ public struct Config: Codable, Sendable {
         greenThreshold = try c.decodeIfPresent(Double.self, forKey: .greenThreshold) ?? 70.0
         orangeThreshold = try c.decodeIfPresent(Double.self, forKey: .orangeThreshold) ?? 30.0
         iconSource = try c.decodeIfPresent(IconSource.self, forKey: .iconSource) ?? .combined
+        theme = try c.decodeIfPresent(AppTheme.self, forKey: .theme) ?? .system
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
         proxyMode = try c.decodeIfPresent(String.self, forKey: .proxyMode) ?? "system"
         proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort) ?? 6152
