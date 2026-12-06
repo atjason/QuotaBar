@@ -908,8 +908,31 @@ private final class SettingsWindow: NSWindow {
 
         let start = NSButton(checkboxWithTitle: "Launch at Login", target: self, action: #selector(launchAtLoginChanged(_:)))
         start.state = config.launchAtLogin ? .on : .off
+        start.translatesAutoresizingMaskIntoConstraints = false
         startup = start
-        stack.addArrangedSubview(start)
+
+        let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+        let versionLabel = NSTextField(labelWithString: "v\(appVersion)")
+        versionLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        versionLabel.textColor = .secondaryLabelColor
+        versionLabel.alignment = .right
+        versionLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let startRow = NSView()
+        startRow.translatesAutoresizingMaskIntoConstraints = false
+        startRow.addSubview(start)
+        startRow.addSubview(versionLabel)
+        NSLayoutConstraint.activate([
+            startRow.widthAnchor.constraint(equalToConstant: fieldWidth),
+            start.leadingAnchor.constraint(equalTo: startRow.leadingAnchor),
+            start.centerYAnchor.constraint(equalTo: startRow.centerYAnchor),
+            start.topAnchor.constraint(greaterThanOrEqualTo: startRow.topAnchor),
+            start.bottomAnchor.constraint(lessThanOrEqualTo: startRow.bottomAnchor),
+            versionLabel.trailingAnchor.constraint(equalTo: startRow.trailingAnchor),
+            versionLabel.centerYAnchor.constraint(equalTo: start.centerYAnchor),
+            versionLabel.leadingAnchor.constraint(greaterThanOrEqualTo: start.trailingAnchor, constant: 8)
+        ])
+        stack.addArrangedSubview(startRow)
 
         let themeSeg = NSSegmentedControl(labels: AppTheme.allCases.map(\.displayName), trackingMode: .selectOne, target: self, action: #selector(themeSelectionChanged(_:)))
         themeSeg.selectedSegment = AppTheme.allCases.firstIndex(of: config.theme) ?? 0
