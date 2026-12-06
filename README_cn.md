@@ -22,7 +22,17 @@
 
 ## 快速开始
 
-需要 macOS 15+ 及 Xcode Command Line Tools（`xcode-select --install`）。
+需要 macOS 15+（支持 Apple Silicon 与 Intel）。
+
+### 下载发布包（推荐）
+
+1. 前往 [GitHub Releases](https://github.com/atjason/QuotaBar/releases/latest) 下载 `QuotaBar-<version>-universal.zip`。
+2. 解压后将 `QuotaBar.app` 拖入 `/Applications`（或 `~/Applications`）即可打开使用。
+3. 官方发布包已完成 Apple Developer ID 签名与公证，下载后可直接启动。
+
+### 从源码构建
+
+需要 Xcode Command Line Tools（`xcode-select --install`）。
 
 ```sh
 ./scripts/build.sh
@@ -46,4 +56,9 @@
 ```sh
 ./scripts/check.sh      # 运行单元测试与源码检查
 ./scripts/measure.sh    # 测量应用物理内存占用与 CPU 使用率
+NOTARY_PROFILE="<profile>" ./scripts/release.sh  # 构建、签名、公证并打包通用 .zip
 ```
+
+## 开源协议
+
+[MIT](LICENSE)

@@ -19,7 +19,11 @@ chmod 755 "$app/Contents/MacOS/QuotaBar"
 cp Info.plist "$app/Contents/Info.plist"
 if [[ -f Resources/AppIcon.icns ]]; then cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"; fi
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
-/usr/bin/codesign --force --sign - "$app"
-/usr/bin/codesign --verify --strict "$app"
+if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+  /usr/bin/codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
+else
+  /usr/bin/codesign --force --sign - "$app"
+fi
+/usr/bin/codesign --verify --deep --strict "$app"
 /usr/bin/file "$app/Contents/MacOS/QuotaBar"
 echo "Built: $app"

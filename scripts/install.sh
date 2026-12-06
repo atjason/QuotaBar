@@ -9,7 +9,7 @@ mkdir -p "$HOME/Applications"
 app="$HOME/Applications/QuotaBar.app"
 if [[ -e "$app" ]]; then
   id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
-  [[ "$id" == 'com.quota-bar.local' ]] || { echo "Refusing to replace an unrelated app: $app" >&2; exit 1; }
+  [[ "$id" == 'net.toolinbox.quota-bar' || "$id" == 'com.quota-bar.local' ]] || { echo "Refusing to replace an unrelated app: $app" >&2; exit 1; }
 fi
 /usr/bin/ditto dist/QuotaBar.app "$app"
 /usr/bin/codesign --verify --strict "$app"

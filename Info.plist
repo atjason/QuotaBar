@@ -3,7 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleName</key><string>QuotaBar</string>
 <key>CFBundleDisplayName</key><string>QuotaBar</string>
-<key>CFBundleIdentifier</key><string>com.quota-bar.local</string>
+<key>CFBundleIdentifier</key><string>net.toolinbox.quota-bar</string>
 <key>CFBundleExecutable</key><string>QuotaBar</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
