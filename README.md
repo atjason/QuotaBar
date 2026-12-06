@@ -26,7 +26,7 @@ Requires macOS 15+ (Apple Silicon or Intel).
 
 ### Download Release (Recommended)
 
-1. Download `QuotaBar-<version>-universal.zip` from [GitHub Releases](https://github.com/atjason/QuotaBar/releases/latest).
+1. Download `QuotaBar-v<version>.zip` from [GitHub Releases](https://github.com/atjason/QuotaBar/releases/latest).
 2. Unzip it, drag `QuotaBar.app` to `/Applications` (or `~/Applications`), and launch it.
 3. Prebuilt releases are signed with an Apple Developer ID and notarized, so they open directly without Gatekeeper warnings.
 
@@ -54,9 +54,10 @@ Requires Xcode Command Line Tools (`xcode-select --install`).
 ## Development
 
 ```sh
-./scripts/check.sh      # Run unit tests and source checks
-./scripts/measure.sh    # Measure physical memory footprint and CPU usage
-NOTARY_PROFILE="<profile>" ./scripts/release.sh  # Build, sign, notarize, and package universal .zip
+./scripts/check.sh                   # Run unit tests and source checks
+./scripts/measure.sh                 # Measure physical memory footprint and CPU usage
+./scripts/release.sh                 # Build, sign, notarize, and package universal .zip
+./scripts/release.sh --publish v0.1.1  # Bump version, tag, push, and publish GitHub Release
 ```
 
 ## License
