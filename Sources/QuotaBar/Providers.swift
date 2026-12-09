@@ -1,9 +1,32 @@
+import CFNetwork
 import Darwin
 import Foundation
+import OSLog
 import QuotaCore
 
-final class NoRedirect: NSObject, URLSessionTaskDelegate {
+private let usageLog = Logger(subsystem: "net.toolinbox.quota-bar", category: "usage")
+
+final class UsageSessionDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let duration = Int(metrics.taskInterval.duration * 1_000)
+        let id = task.taskIdentifier
+        if metrics.transactionMetrics.isEmpty {
+            usageLog.notice("Codex task=\(id) elapsed_ms=\(duration) transactions=0")
+        }
+        for (index, transaction) in metrics.transactionMetrics.enumerated() {
+            let status = (transaction.response as? HTTPURLResponse)?.statusCode ?? 0
+            let stage: String
+            if transaction.responseStartDate != nil { stage = "response" }
+            else if transaction.requestStartDate != nil { stage = "request" }
+            else if transaction.secureConnectionStartDate != nil && transaction.secureConnectionEndDate == nil { stage = "tls" }
+            else if transaction.connectStartDate != nil && transaction.connectEndDate == nil { stage = "connect" }
+            else if transaction.domainLookupStartDate != nil && transaction.domainLookupEndDate == nil { stage = "dns" }
+            else { stage = "before_request" }
+            usageLog.notice("Codex task=\(id) transaction=\(index) elapsed_ms=\(duration) proxy=\(transaction.isProxyConnection) reused=\(transaction.isReusedConnection) stage=\(stage, privacy: .public) status=\(status)")
+        }
+    }
 }
 final class HTTP {
     let session: URLSession
@@ -11,11 +34,20 @@ final class HTTP {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil; c.httpCookieStorage = nil; c.urlCredentialStorage = nil; c.httpShouldSetCookies = false
         c.requestCachePolicy = .reloadIgnoringLocalCacheData; c.timeoutIntervalForRequest = 15; c.timeoutIntervalForResource = 25
-        session = URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
+        session = URLSession(configuration: c, delegate: UsageSessionDelegate(), delegateQueue: nil)
     }
     deinit { session.finishTasksAndInvalidate() }
     func data(_ r: URLRequest) async throws -> Data {
-        let (d, response) = try await session.data(for: r)
+        let (d, response): (Data, URLResponse)
+        do {
+            (d, response) = try await session.data(for: r)
+        } catch {
+            let failure = error as NSError
+            let streamDomain = failure.userInfo["_kCFStreamErrorDomainKey"] as? Int ?? 0
+            let streamCode = failure.userInfo["_kCFStreamErrorCodeKey"] as? Int ?? 0
+            usageLog.error("Codex domain=\(failure.domain, privacy: .public) code=\(failure.code) stream_domain=\(streamDomain) stream_code=\(streamCode)")
+            throw error
+        }
         guard let h = response as? HTTPURLResponse else { throw Failure.message("Invalid HTTP response") }
         guard (200...299).contains(h.statusCode) else { throw Failure.http(h.statusCode) }
         guard d.count <= 2_000_000 else { throw Failure.message("API response too large") }
@@ -38,6 +70,8 @@ enum CodexProvider {
     }
 }
 enum AntigravityProvider {
+    private static let timeoutSeconds = 30
+
     private static func resolveExecutable(_ configured: String) -> String? {
         let fm = FileManager.default
         if !configured.isEmpty {
@@ -76,6 +110,12 @@ enum AntigravityProvider {
     }
 
     private static func readUsage(executable: String) throws -> Data {
+        let started = DispatchTime.now()
+        let environment = ProcessInfo.processInfo.environment
+        let proxyEnvironment = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+            .contains { environment[$0]?.isEmpty == false }
+        let systemProxy = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]
+        let systemHTTPSEnabled = (systemProxy?[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["usage", "--json"]
@@ -90,6 +130,16 @@ enum AntigravityProvider {
 
         let readHandles = [output.fileHandleForReading, errors.fileHandleForReading]
         defer { for handle in readHandles { try? handle.close() } }
+        var stage = "pipes"
+        var captured = [Data(), Data()]
+        var openPipes = readHandles.count
+        var processID: Int32 = 0
+        var exitStatus: Int32 = -1
+        var elapsedBeforeCleanup: UInt64?
+        defer {
+            let elapsed = elapsedBeforeCleanup ?? (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
+            usageLog.notice("agy pid=\(processID) stage=\(stage, privacy: .public) elapsed_ms=\(elapsed) limit_s=\(timeoutSeconds) inherited_proxy_env=\(proxyEnvironment) system_https_proxy=\(systemHTTPSEnabled) open_pipes=\(openPipes) stdout_bytes=\(captured[0].count) stderr_bytes=\(captured[1].count) exit=\(exitStatus)")
+        }
         let readFailure = Failure.message("Failed to read agy quota output.")
         var descriptors = try readHandles.map { handle -> pollfd in
             let fd = handle.fileDescriptor
@@ -97,7 +147,8 @@ enum AntigravityProvider {
             return pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         }
 
-        let deadline = DispatchTime.now() + .seconds(15)
+        stage = "launch"
+        let deadline = DispatchTime.now() + .seconds(timeoutSeconds)
         do {
             try process.run()
         } catch {
@@ -105,8 +156,10 @@ enum AntigravityProvider {
         }
         // On macOS, Process launches the child in a new group named by its PID.
         // The group remains addressable if the child exits before its descendants.
-        let processGroup = -process.processIdentifier
+        processID = process.processIdentifier
+        let processGroup = -processID
         defer {
+            elapsedBeforeCleanup = (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
             if kill(processGroup, SIGTERM) == 0 {
                 Thread.sleep(forTimeInterval: 0.25)
                 kill(processGroup, SIGKILL)
@@ -114,18 +167,23 @@ enum AntigravityProvider {
             if process.isRunning { _ = exited.wait(timeout: .now() + .milliseconds(250)) }
         }
 
-        let timeout = Failure.message("agy usage timed out. Check network or agy login.")
+        let timeout = Failure.message("agy usage timed out after \(timeoutSeconds) seconds.")
         let outputLimit = 2_000_000
         let errorLimit = 65_536
-        var captured = [Data(), Data()]
         var buffer = [UInt8](repeating: 0, count: 8_192)
-        var openPipes = descriptors.count
+        stage = "read_output"
         while openPipes > 0 {
             let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadline.uptimeNanoseconds else { throw timeout }
+            guard now < deadline.uptimeNanoseconds else {
+                stage = "timeout_read_output"
+                throw timeout
+            }
             let remaining = deadline.uptimeNanoseconds - now
             let ready = poll(&descriptors, nfds_t(descriptors.count), Int32((remaining + 999_999) / 1_000_000))
-            if ready == 0 { throw timeout }
+            if ready == 0 {
+                stage = "timeout_read_output"
+                throw timeout
+            }
             if ready < 0 {
                 if errno == EINTR { continue }
                 throw readFailure
@@ -151,8 +209,13 @@ enum AntigravityProvider {
             }
         }
 
-        guard exited.wait(timeout: deadline) == .success else { throw timeout }
-        guard process.terminationStatus == 0 else {
+        guard exited.wait(timeout: deadline) == .success else {
+            stage = "timeout_wait_exit"
+            throw timeout
+        }
+        exitStatus = process.terminationStatus
+        stage = "exited"
+        guard exitStatus == 0 else {
             let errorText = (String(data: captured[1], encoding: .utf8) ?? "").lowercased()
             if errorText.contains("login") || errorText.contains("auth") || errorText.contains("sign in") {
                 throw Failure.message("agy is not signed in. Run agy in terminal, then refresh.")
@@ -162,6 +225,7 @@ enum AntigravityProvider {
         guard !captured[0].isEmpty else {
             throw Failure.message("agy returned no quota data. Check agy login.")
         }
+        stage = "output_received"
         return captured[0]
     }
 }
