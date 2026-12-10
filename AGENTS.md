@@ -7,3 +7,4 @@
 5. Missing values are unknown, not 0/100. Retain cached data on full failure, label stale; partial data must be visible as such. Reset is server-provided or unknown. No model calls.
 6. Runtime config in ~/quotabar/ only, with secrets in Keychain. System proxy only. No telemetry.
 7. Run `swift test`, `scripts/check.sh`, and a native macOS release build after changes. Test live only with user authorization; never put secrets into fixtures. Record footprint via `scripts/measure.sh`.
+8. After every successful local build of the native macOS app bundle, quit any running QuotaBar instance and wait for it to exit. Copy `dist/QuotaBar.app` to `/Applications/QuotaBar.app`, verify the installed bundle signature and executable against the build output, then launch `/Applications/QuotaBar.app` and confirm it is running from that path.

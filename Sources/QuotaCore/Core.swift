@@ -58,8 +58,8 @@ public enum ResetProximity: Equatable, Sendable {
     case approaching
     case normal
 
-    public static func forQuota(_ row: Quota, now: Date = Date()) -> ResetProximity {
-        guard let reset = row.reset else { return .normal }
+    public static func forQuota(_ row: Quota, resetOverride: Date? = nil, now: Date = Date()) -> ResetProximity {
+        guard let reset = resetOverride ?? row.reset else { return .normal }
         let seconds = reset.timeIntervalSince(now)
         guard seconds > 0 else { return .normal }
         switch row.shortWindow {
@@ -147,6 +147,15 @@ public struct Snapshot: Codable, Sendable {
         self.plan = plan; self.rows = rows; self.captured = captured; self.note = note
     }
 }
+public struct CodexResetCredits: Sendable {
+    public let expirations: [Date]
+    public let hasUnknownExpiration: Bool
+
+    public func expiration(in row: Quota, now: Date = Date()) -> Date? {
+        guard row.family == "Codex", row.shortWindow == "1w", let weeklyReset = row.reset else { return nil }
+        return expirations.filter { now < $0 && $0 < weeklyReset }.min()
+    }
+}
 public enum Failure: LocalizedError, Sendable {
     case message(String), http(Int)
     public var errorDescription: String? {
@@ -184,6 +193,17 @@ public enum Parse {
         }
         guard !rows.isEmpty else { throw Failure.message("Codex limits not available") }
         return Snapshot(plan: o["plan_type"] as? String, rows: rows, note: rows.count < 2 ? "Partial quota response" : nil)
+    }
+    public static func codexResetCredits(_ data: Data) throws -> CodexResetCredits {
+        let payload = try object(data)
+        guard let credits = payload["credits"] as? [[String: Any]] else {
+            throw Failure.message("Invalid Codex reset credits response")
+        }
+        let available = credits.filter { $0["status"] as? String == "available" }
+        let expirations = available.filter { $0["reset_type"] as? String == "codex_rate_limits" }
+            .compactMap { date($0["expires_at"]) }
+        let availableCount = number(payload["available_count"]) ?? Double(available.count)
+        return CodexResetCredits(expirations: expirations, hasUnknownExpiration: max(availableCount, Double(available.count)) > Double(expirations.count))
     }
     public static func group(_ id: String) -> String? {
         let s = id.lowercased()
@@ -268,18 +288,19 @@ public enum Parse {
         if m >= 1440 { return "\(m/1440)d \((m%1440)/60)h" }
         if m >= 60 { return "\(m/60)h \(m%60)m" }; return "\(m)m"
     }
-    public static func resetTime(_ reset: Date?, timeZone: TimeZone = .current) -> String {
+    public static func resetTime(_ reset: Date?, timeZone: TimeZone = .current, includeDate: Bool = false) -> String {
         guard let reset else { return "--:--" }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = timeZone
-        f.dateFormat = "HH:mm"
+        f.dateFormat = includeDate ? "MMM d, yyyy HH:mm" : "HH:mm"
         return f.string(from: reset)
     }
-    public static func weeklyResetTime(_ reset: Date?, now: Date = Date()) -> String {
+    public static func weeklyResetTime(_ reset: Date?, now: Date = Date(), timeZone: TimeZone = .current) -> String {
         guard let reset else { return "--" }
         let seconds = reset.timeIntervalSince(now)
         guard seconds > 0 else { return "0m" }
+        if seconds < 5 * 3600 { return resetTime(reset, timeZone: timeZone) }
         let m = Int(ceil(min(seconds, 315360000) / 60))
         if m >= 1440 { return "\(m / 1440)d \((m % 1440) / 60)h" }
         if m >= 60 { return "\(m / 60)h" }

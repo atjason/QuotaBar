@@ -33,11 +33,11 @@ private func resetTextColor(for proximity: ResetProximity) -> NSColor {
 
 private func resetToolTip(for row: Quota, now: Date = Date()) -> String {
     guard let reset = row.reset else { return "Reset unknown" }
+    if row.shortWindow == "1w" {
+        return "Resets at \(Parse.resetTime(reset, includeDate: true))"
+    }
     guard reset.timeIntervalSince(now) > 0 else { return "Reset due" }
     let countdown = Parse.countdown(reset, now: now)
-    if row.shortWindow == "1w" {
-        return "Resets in \(countdown)"
-    }
     return "Resets at \(Parse.resetTime(reset)) (\(countdown))"
 }
 
@@ -158,12 +158,12 @@ private final class SectionHeaderView: NSView {
 private final class QuotaRowView: NSView {
     let resetLabel: NSTextField?
 
-    init(row: Quota, config: Config, showReset: Bool, now: Date = Date()) {
+    init(row: Quota, config: Config, showReset: Bool, creditExpiration: Date? = nil, now: Date = Date()) {
         if showReset {
             let reset = NSTextField(labelWithString: "")
             reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             reset.alignment = .right
-            reset.frame = NSRect(x: 196, y: 3.5, width: 44, height: 15)
+            reset.frame = NSRect(x: 196, y: 3.5, width: panelWidth - 210, height: 15)
             self.resetLabel = reset
         } else {
             self.resetLabel = nil
@@ -191,16 +191,31 @@ private final class QuotaRowView: NSView {
         addSubview(pct)
 
         if let resetLabel {
-            updateReset(for: row, now: now)
+            updateReset(for: row, creditExpiration: creditExpiration, now: now)
             addSubview(resetLabel)
         }
     }
     required init?(coder: NSCoder) { nil }
 
-    func updateReset(for row: Quota, now: Date = Date()) {
+    func updateReset(for row: Quota, creditExpiration: Date? = nil, now: Date = Date()) {
         guard let resetLabel else { return }
-        resetLabel.stringValue = row.shortWindow == "1w" ? Parse.weeklyResetTime(row.reset, now: now) : Parse.resetTime(row.reset)
-        resetLabel.textColor = resetTextColor(for: ResetProximity.forQuota(row, now: now))
+        let reset = creditExpiration ?? row.reset
+        let text = row.shortWindow == "1w" ? Parse.weeklyResetTime(reset, now: now) : Parse.resetTime(reset)
+        let color = resetTextColor(for: ResetProximity.forQuota(row, resetOverride: creditExpiration, now: now))
+        if let creditExpiration {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .right
+            resetLabel.attributedStringValue = NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: color,
+                .paragraphStyle: paragraph,
+                .underlineStyle: NSUnderlineStyle.single.rawValue
+            ])
+            resetLabel.toolTip = "Full reset available until \(creditExpiration.formatted(date: .abbreviated, time: .shortened))"
+            return
+        }
+        resetLabel.stringValue = text
+        resetLabel.textColor = color
         resetLabel.toolTip = resetToolTip(for: row, now: now)
     }
 }
@@ -359,6 +374,12 @@ private final class SettingsWindow: NSWindow {
     private var resetUpdates: [(QuotaRowView, Quota)] = []
     private var footerRowView: FooterRowView?
     private var keyMonitor: Any?
+    private var codexAccountID: String?
+    private var codexQuotaMatchesCredits = false
+    private var resetCredits: CodexResetCredits?
+    private var resetCreditsError: String?
+    private var resetCreditsTimer: Timer?
+    private var resetCreditsTask: Task<Void, Never>?
     var configURL: URL { directory.appendingPathComponent("config.json") }
     var cacheURL: URL { directory.appendingPathComponent("cache.json") }
 
@@ -439,12 +460,66 @@ private final class SettingsWindow: NSWindow {
         updateRefreshUI()
         let c = config, h = http!
         Task {
-            let res = await result { try await CodexProvider.fetch(c, h) }
+            let credentials = Result { try CodexProvider(c) }
+            if case .success(let provider) = credentials { updateCodexAccount(provider.accountID) }
+            if resetCreditsTimer == nil { refreshCodexResetCredits(credentials) }
+            let res = await result { try await credentials.get().fetch(h) }
+            if case .success = res, let provider = try? credentials.get() {
+                codexQuotaMatchesCredits = config.codexEnabled && provider.accountID == codexAccountID
+            }
             apply(res, name: "Codex")
             persistCache()
             refreshingCodex = false
             updateRefreshUI()
             updateIcon()
+            refreshPopoverContent()
+        }
+    }
+
+    private func updateCodexAccount(_ accountID: String?) {
+        guard codexAccountID != accountID else { return }
+        codexAccountID = accountID
+        clearCodexResetCredits()
+        refreshPopoverContent()
+    }
+
+    private func clearCodexResetCredits() {
+        resetCreditsTimer?.invalidate()
+        resetCreditsTimer = nil
+        resetCreditsTask?.cancel()
+        resetCreditsTask = nil
+        resetCredits = nil
+        resetCreditsError = nil
+        codexQuotaMatchesCredits = false
+    }
+
+    @objc private func pollCodexResetCredits(_ timer: Timer) {
+        refreshCodexResetCredits(Result { try CodexProvider(config) })
+    }
+
+    private func refreshCodexResetCredits(_ credentials: Result<CodexProvider, Error>) {
+        guard config.codexEnabled else { return }
+        if case .success(let provider) = credentials { updateCodexAccount(provider.accountID) }
+        guard resetCreditsTask == nil else { return }
+        if resetCreditsTimer == nil {
+            let timer = Timer(timeInterval: 3_600, target: self, selector: #selector(pollCodexResetCredits(_:)), userInfo: nil, repeats: true)
+            timer.tolerance = 30
+            RunLoop.main.add(timer, forMode: .common)
+            resetCreditsTimer = timer
+        }
+        let h = http!
+        resetCreditsTask = Task {
+            do {
+                let credits = try await credentials.get().fetchResetCredits(h)
+                guard !Task.isCancelled else { return }
+                resetCredits = credits
+                resetCreditsError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                let status = resetCredits == nil ? "Reset credits unavailable" : "Reset credits stale"
+                resetCreditsError = "\(status) · \(safe(error))"
+            }
+            resetCreditsTask = nil
             refreshPopoverContent()
         }
     }
@@ -588,13 +663,14 @@ private final class SettingsWindow: NSWindow {
 
     @objc func updateRelativeTimes(_ timer: Timer) {
         let now = Date()
+        let credits = codexQuotaMatchesCredits ? resetCredits : nil
         for (header, providerKey) in headerUpdates {
             let (text, stale) = headerTimeStatus(for: providerKey)
             header.rightLabel.stringValue = text
             header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
         }
         for (rowView, row) in resetUpdates {
-            rowView.updateReset(for: row, now: now)
+            rowView.updateReset(for: row, creditExpiration: credits?.expiration(in: row, now: now), now: now)
         }
     }
 
@@ -621,6 +697,7 @@ private final class SettingsWindow: NSWindow {
 
         // 1. Codex
         if config.codexEnabled {
+            let credits = codexQuotaMatchesCredits ? resetCredits : nil
             let (codexTime, codexStale) = headerTimeStatus(for: "Codex")
             let codexHeader = SectionHeaderView(title: "Codex", rightText: codexTime, stale: codexStale)
             headerUpdates.append((codexHeader, "Codex"))
@@ -628,7 +705,8 @@ private final class SettingsWindow: NSWindow {
 
             if let s = snapshots["Codex"] {
                 for r in sortedRows(s.rows) {
-                    let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                    let expiration = credits?.expiration(in: r, now: now)
+                    let rowView = QuotaRowView(row: r, config: config, showReset: true, creditExpiration: expiration, now: now)
                     resetUpdates.append((rowView, r))
                     rows.append(rowView)
                 }
@@ -637,6 +715,11 @@ private final class SettingsWindow: NSWindow {
                 rows.append(StatusTextView(text: "No quota data yet"))
             }
             if let e = errors["Codex"] { rows.append(StatusTextView(text: e, isError: true)) }
+            if let resetCreditsError {
+                rows.append(StatusTextView(text: resetCreditsError, isError: true))
+            } else if resetCredits?.hasUnknownExpiration == true {
+                rows.append(StatusTextView(text: "Some reset credit expirations are unknown"))
+            }
             rows.append(SeparatorRowView())
         }
 
@@ -1084,7 +1167,10 @@ private final class SettingsWindow: NSWindow {
 
         config.codexEnabled = codexOn
         config.agyEnabled = agyOn
-        if !codexOn { errors.removeValue(forKey: "Codex") }
+        if !codexOn {
+            errors.removeValue(forKey: "Codex")
+            clearCodexResetCredits()
+        }
         if !agyOn { errors.removeValue(forKey: "Google") }
         persistConfigSilently()
         updateIcon()
@@ -1143,12 +1229,14 @@ private final class SettingsWindow: NSWindow {
         next.launchAtLogin = startup?.state == .on
         next.normalize()
         if next.agyPath != config.agyPath { snapshots.removeValue(forKey: "Google"); try write(snapshots, to: cacheURL) }
-        if next.codexAuthPath != config.codexAuthPath { snapshots.removeValue(forKey: "Codex"); try write(snapshots, to: cacheURL) }
+        let codexPathChanged = next.codexAuthPath != config.codexAuthPath
+        if codexPathChanged { snapshots.removeValue(forKey: "Codex"); try write(snapshots, to: cacheURL) }
         if !next.codexEnabled { errors.removeValue(forKey: "Codex") }
         if !next.agyEnabled { errors.removeValue(forKey: "Google") }
         try write(next, to: configURL)
         let intervalChanged = next.refreshMinutes != config.refreshMinutes
         config = next
+        if codexPathChanged { clearCodexResetCredits() }
         if intervalChanged { rescheduleRefreshTimer() }
         applyTheme()
         applyLaunchAtLogin()

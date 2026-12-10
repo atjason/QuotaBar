@@ -2,6 +2,39 @@ import XCTest
 @testable import QuotaCore
 
 final class QuotaCoreTests: XCTestCase {
+    func testCodexResetCreditSelectionUsesCurrentWeeklyWindow() throws {
+        let credits = try Parse.codexResetCredits(data(#"""
+        {"available_count":5,"credits":[
+          {"status":"available","reset_type":"codex_rate_limits","expires_at":"2026-12-12T20:26:00Z"},
+          {"status":"available","reset_type":"codex_rate_limits","expires_at":"2026-12-11T20:26:00Z"},
+          {"status":"available","reset_type":"codex_rate_limits","expires_at":"2026-12-16T20:26:00Z"},
+          {"status":"available","reset_type":"codex_rate_limits","expires_at":"2026-12-17T20:26:00Z"},
+          {"status":"available","reset_type":"codex_rate_limits","expires_at":null},
+          {"status":"redeemed","reset_type":"codex_rate_limits","expires_at":"2026-12-10T20:26:00Z"}
+        ]}
+        """#))
+        let first = try XCTUnwrap(Parse.date("2026-12-11T20:26:00Z"))
+        let second = try XCTUnwrap(Parse.date("2026-12-12T20:26:00Z"))
+        let weeklyReset = Parse.date("2026-12-16T20:26:00Z")
+        let week = Quota(id: "secondary_window", family: "Codex", window: "1w", remaining: 60, reset: weeklyReset)
+        let fiveHour = Quota(id: "primary_window", family: "Codex", window: "5h", remaining: 80, reset: weeklyReset)
+        let unknownWeek = Quota(id: "secondary_window", family: "Codex", window: "1w", remaining: 60, reset: nil)
+        let gemini = Quota(id: "gemini-weekly", family: "Gemini", window: "1w", remaining: 80, reset: weeklyReset)
+        let now = first.addingTimeInterval(-86_400)
+
+        XCTAssertTrue(credits.hasUnknownExpiration)
+        XCTAssertEqual(credits.expiration(in: week, now: now), first)
+        XCTAssertEqual(credits.expiration(in: week, now: first), second)
+        XCTAssertNil(credits.expiration(in: week, now: second))
+        XCTAssertNil(credits.expiration(in: fiveHour, now: now))
+        XCTAssertNil(credits.expiration(in: unknownWeek, now: now))
+        XCTAssertNil(credits.expiration(in: gemini, now: now))
+        XCTAssertThrowsError(try Parse.codexResetCredits(data(#"{"available_count":0}"#)))
+        let empty = try Parse.codexResetCredits(data(#"{"available_count":0,"credits":[]}"#))
+        XCTAssertFalse(empty.hasUnknownExpiration)
+        XCTAssertNil(empty.expiration(in: week, now: now))
+    }
+
     func data(_ s: String) -> Data { Data(s.utf8) }
 
     func testCodex() throws {
@@ -71,11 +104,13 @@ final class QuotaCoreTests: XCTestCase {
         let tz = TimeZone(secondsFromGMT: 8 * 3600)!
         let d = Parse.date("2026-12-05T06:08:00Z")
         XCTAssertEqual(Parse.resetTime(d, timeZone: tz), "14:08")
+        XCTAssertEqual(Parse.resetTime(d, timeZone: tz, includeDate: true), "Dec 5, 2026 14:08")
         XCTAssertEqual(Parse.resetTime(nil, timeZone: tz), "--:--")
 
         XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(2 * 86400 + 6 * 3600), now: n), "2d 6h")
         XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(5 * 3600), now: n), "5h")
-        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(45 * 60), now: n), "45m")
+        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(5 * 3600 - 1), now: n, timeZone: tz), "13:16")
+        XCTAssertEqual(Parse.weeklyResetTime(n.addingTimeInterval(45 * 60), now: n, timeZone: tz), "09:01")
         XCTAssertEqual(Parse.weeklyResetTime(n, now: n), "0m")
         XCTAssertEqual(Parse.weeklyResetTime(nil, now: n), "--")
 

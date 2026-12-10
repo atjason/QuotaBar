@@ -54,19 +54,36 @@ final class HTTP {
         return d
     }
 }
-enum CodexProvider {
-    static func fetch(_ config: Config, _ http: HTTP) async throws -> Snapshot {
+struct CodexProvider {
+    private let accessToken: String
+    let accountID: String?
+
+    init(_ config: Config) throws {
         let env = ProcessInfo.processInfo.environment
         let home = env["CODEX_HOME"] ?? NSHomeDirectory() + "/.codex"
         let path = config.codexAuthPath.isEmpty ? home + "/auth.json" : (config.codexAuthPath as NSString).expandingTildeInPath
         guard let raw = FileManager.default.contents(atPath: path), raw.count < 1_000_000 else { throw Failure.message("Codex auth.json not found. Sign in separately or set its path.") }
         let obj = try Parse.object(raw)
         guard let tokens = obj["tokens"] as? [String: Any], let access = tokens["access_token"] as? String, !access.isEmpty else { throw Failure.message("No ChatGPT OAuth token in Codex auth.json") }
-        var r = try Requests.request("https://chatgpt.com/backend-api/wham/usage", token: access)
-        if let id = tokens["account_id"] as? String, !id.isEmpty { r.setValue(id, forHTTPHeaderField: "ChatGPT-Account-Id") }
+        accessToken = access
+        accountID = (tokens["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    private func request(_ endpoint: String) throws -> URLRequest {
+        var r = try Requests.request("https://chatgpt.com/backend-api/wham/\(endpoint)", token: accessToken)
+        if let accountID { r.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id") }
+        return r
+    }
+
+    func fetch(_ http: HTTP) async throws -> Snapshot {
+        let r = try request("usage")
         do { let data = try await http.data(r); return try Parse.codex(data) }
         catch Failure.http(401) { throw Failure.message("Codex authorization expired. Sign in separately, then refresh.") }
         catch Failure.http(403) { throw Failure.message("Codex quota access denied (403). Check account and network.") }
+    }
+
+    func fetchResetCredits(_ http: HTTP) async throws -> CodexResetCredits {
+        try await Parse.codexResetCredits(http.data(request("rate-limit-reset-credits")))
     }
 }
 enum AntigravityProvider {
