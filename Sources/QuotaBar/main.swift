@@ -438,10 +438,13 @@ private final class SettingsWindow: NSWindow {
     @objc func backgroundRefresh(_ timer: Timer) { refreshAll() }
 
     @objc func woke(_ notification: Notification) {
-        let now = Date()
-        if lastRefreshAttempt.map({ now.timeIntervalSince($0) >= TimeInterval(config.refreshSeconds) }) ?? true {
-            refreshAll()
-        }
+        refreshIfDue()
+    }
+
+    private func refreshIfDue() {
+        if let lastRefreshAttempt,
+           Date().timeIntervalSince(lastRefreshAttempt) < TimeInterval(config.refreshSeconds) { return }
+        refreshAll()
     }
 
     @objc func refreshNow() { refreshAll() }
@@ -646,6 +649,7 @@ private final class SettingsWindow: NSWindow {
             }
             return event
         }
+        refreshIfDue()
     }
 
     func popoverDidClose(_ notification: Notification) {
