@@ -51,16 +51,19 @@ final class QuotaCoreTests: XCTestCase {
     }
 
     func testAgyUsage() throws {
-        let payload = #"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.94,"reset_time":"2026-12-11T14:08:57Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-05T03:10:46Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#
+        let payload = #"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.94,"reset_time":"2026-12-11T14:08:57Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-05T03:10:46Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.5,"reset_time":"2026-12-14T18:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#
         let s = try Parse.agyUsage(data(payload))
         XCTAssertEqual(s.rows.count, 4)
         XCTAssertEqual(s.rows.map(\.family), ["Gemini", "Gemini", "Claude + GPT", "Claude + GPT"])
         XCTAssertEqual(s.rows.map(\.window), ["1w", "5h", "1w", "5h"])
         XCTAssertEqual(s.rows[0].remaining ?? -1, 94, accuracy: 0.001)
         XCTAssertEqual(s.rows[1].remaining ?? -1, 80, accuracy: 0.001)
-        XCTAssertEqual(s.rows[2].remaining ?? -1, 100, accuracy: 0.001)
+        XCTAssertEqual(s.rows[2].remaining ?? -1, 50, accuracy: 0.001)
+        XCTAssertEqual(s.rows[3].remaining ?? -1, 100, accuracy: 0.001)
         XCTAssertNotNil(s.rows[0].reset)
-        XCTAssertNil(s.rows[2].reset)
+        XCTAssertNotNil(s.rows[2].reset)
+        XCTAssertNotEqual(s.rows[0].reset, s.rows[2].reset)
+        XCTAssertNil(s.rows[3].reset)
         XCTAssertNil(s.note)
     }
 

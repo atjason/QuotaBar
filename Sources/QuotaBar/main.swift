@@ -465,7 +465,9 @@ private final class SettingsWindow: NSWindow {
         Task {
             let credentials = Result { try CodexProvider(c) }
             if case .success(let provider) = credentials { updateCodexAccount(provider.accountID) }
-            if resetCreditsTimer == nil { refreshCodexResetCredits(credentials) }
+            if resetCreditsTimer == nil || resetCreditsError != nil || resetCredits == nil {
+                refreshCodexResetCredits(credentials)
+            }
             let res = await result { try await credentials.get().fetch(h) }
             if case .success = res, let provider = try? credentials.get() {
                 codexQuotaMatchesCredits = config.codexEnabled && provider.accountID == codexAccountID
@@ -752,7 +754,7 @@ private final class SettingsWindow: NSWindow {
             }
             rows.append(SeparatorRowView())
 
-            // 3. Claude + GPT (no refresh time on header, no reset time on rows)
+            // 3. Claude + GPT (no refresh time on header; each row shows its own reset time)
             rows.append(SectionHeaderView(title: "Claude + GPT", rightText: "", stale: false))
 
             if let s = googleSnapshot {
@@ -761,7 +763,9 @@ private final class SettingsWindow: NSWindow {
                     rows.append(StatusTextView(text: "Limits unavailable"))
                 } else {
                     for r in claudeRows {
-                        rows.append(QuotaRowView(row: r, config: config, showReset: false))
+                        let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                        resetUpdates.append((rowView, r))
+                        rows.append(rowView)
                     }
                 }
                 if let note = s.note { rows.append(StatusTextView(text: note)) }
