@@ -2,7 +2,7 @@ import AppKit
 import ServiceManagement
 import QuotaCore
 
-private let panelWidth: CGFloat = 254
+private let panelWidth: CGFloat = 264
 
 private func alertColor(for level: QuotaLevel) -> NSColor {
     switch level {
@@ -135,7 +135,7 @@ private final class ProgressBarView: NSView {
 private final class SectionHeaderView: NSView {
     let rightLabel: NSTextField
 
-    init(title: String, rightText: String, stale: Bool) {
+    init(title: String, rightText: String, stale: Bool, toolTip: String? = nil) {
         let right = NSTextField(labelWithString: rightText)
         self.rightLabel = right
         super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 22))
@@ -143,14 +143,28 @@ private final class SectionHeaderView: NSView {
         let left = NSTextField(labelWithString: title)
         left.font = .systemFont(ofSize: 13, weight: .semibold)
         left.textColor = .labelColor
-        left.frame = NSRect(x: 14, y: 2, width: 120, height: 18)
+        left.lineBreakMode = .byTruncatingMiddle
+        left.toolTip = toolTip
+        left.frame = NSRect(x: 14, y: 2, width: 134, height: 18)
         addSubview(left)
 
         right.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         right.textColor = stale ? .systemOrange : .secondaryLabelColor
         right.alignment = .right
-        right.frame = NSRect(x: 134, y: 3, width: panelWidth - 148, height: 16)
+        right.frame = NSRect(x: 150, y: 3, width: panelWidth - 164, height: 16)
         addSubview(right)
+    }
+    required init?(coder: NSCoder) { nil }
+}
+
+private final class SubSectionLabelView: NSView {
+    init(title: String) {
+        super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 18))
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.frame = NSRect(x: 14, y: 1, width: panelWidth - 28, height: 15)
+        addSubview(label)
     }
     required init?(coder: NSCoder) { nil }
 }
@@ -163,7 +177,7 @@ private final class QuotaRowView: NSView {
             let reset = NSTextField(labelWithString: "")
             reset.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             reset.alignment = .right
-            reset.frame = NSRect(x: 196, y: 3.5, width: panelWidth - 210, height: 15)
+            reset.frame = NSRect(x: 190, y: 3.5, width: panelWidth - 204, height: 15)
             self.resetLabel = reset
         } else {
             self.resetLabel = nil
@@ -179,7 +193,7 @@ private final class QuotaRowView: NSView {
         win.frame = NSRect(x: 14, y: 3, width: 24, height: 16)
         addSubview(win)
 
-        let bar = ProgressBarView(frame: NSRect(x: 44, y: 7.5, width: 106, height: 7), percent: row.remaining, fillColor: color)
+        let bar = ProgressBarView(frame: NSRect(x: 44, y: 7.5, width: 102, height: 7), percent: row.remaining, fillColor: color)
         addSubview(bar)
 
         let pctText = row.remaining.map { String(format: "%.0f%%", $0) } ?? "N/A"
@@ -187,7 +201,7 @@ private final class QuotaRowView: NSView {
         pct.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         pct.textColor = .labelColor
         pct.alignment = .right
-        pct.frame = NSRect(x: 156, y: 3, width: 36, height: 16)
+        pct.frame = NSRect(x: 150, y: 3, width: 36, height: 16)
         addSubview(pct)
 
         if let resetLabel {
@@ -200,6 +214,12 @@ private final class QuotaRowView: NSView {
     func updateReset(for row: Quota, creditExpiration: Date? = nil, now: Date = Date()) {
         guard let resetLabel else { return }
         let reset = creditExpiration ?? row.reset
+        if creditExpiration == nil, let reset, reset.timeIntervalSince(now) <= 0 {
+            resetLabel.stringValue = "Reset due"
+            resetLabel.textColor = .systemGreen
+            resetLabel.toolTip = "Reset due (last reset at \(Parse.resetTime(reset, includeDate: row.shortWindow == "1w")))"
+            return
+        }
         let text = row.shortWindow == "1w" ? Parse.weeklyResetTime(reset, now: now) : Parse.resetTime(reset)
         let color = resetTextColor(for: ResetProximity.forQuota(row, resetOverride: creditExpiration, now: now))
         if let creditExpiration {
@@ -304,7 +324,7 @@ private final class FooterRowView: NSView {
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
         settings.imagePosition = .imageOnly
         settings.contentTintColor = .secondaryLabelColor
-        settings.toolTip = "Settings (S)"
+        settings.toolTip = "Settings (⌘, / S)"
 
         let quit = NSButton(frame: NSRect(x: quitX, y: 2, width: iconSize, height: iconSize))
         quit.title = ""
@@ -352,8 +372,10 @@ private final class SettingsWindow: NSWindow {
     var errors: [String: String] = [:]
     var lastRefreshAttempt: Date?
     var refreshingCodex = false
-    var refreshingGoogle = false
-    var refreshing: Bool { refreshingCodex || refreshingGoogle }
+    var refreshingAgySources: Set<AgySource> = []
+    var activeAgyAccounts: [AgySource: String] = [:]
+    var agySourceErrors: [AgySource: String] = [:]
+    var refreshing: Bool { refreshingCodex || !refreshingAgySources.isEmpty }
     var status: NSStatusItem!
     var popover: NSPopover?
     var refreshTimer: Timer?
@@ -365,12 +387,14 @@ private final class SettingsWindow: NSWindow {
     var codexSwitch: NSSwitch?
     var agySwitch: NSSwitch?
     var agyPath: NSTextField?
+    var agyRemoteHostsField: NSTextField?
     var authPath: NSTextField?
     var startup: NSButton?
     var saveButton: NSButton?
     var actionRow: NSStackView?
     var settingsMessage: NSTextField?
     private var headerUpdates: [(SectionHeaderView, String)] = []
+    private var agyHeaderUpdates: [(SectionHeaderView, String)] = []
     private var resetUpdates: [(QuotaRowView, Quota)] = []
     private var footerRowView: FooterRowView?
     private var keyMonitor: Any?
@@ -382,6 +406,9 @@ private final class SettingsWindow: NSWindow {
     private var resetCreditsTask: Task<Void, Never>?
     var configURL: URL { directory.appendingPathComponent("config.json") }
     var cacheURL: URL { directory.appendingPathComponent("cache.json") }
+    private var configuredAgySources: [AgySource] {
+        [.local] + config.agyRemoteHosts.map { .remote($0) }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -400,7 +427,9 @@ private final class SettingsWindow: NSWindow {
         if let d = try? Data(contentsOf: cacheURL), let s = try? JSONDecoder().decode([String: Snapshot].self, from: d) {
             snapshots = s
             if config.codexEnabled, s["Codex"] != nil { errors["Codex"] = "Cached data; awaiting refresh" }
-            if config.agyEnabled, s["Google"] != nil { errors["Google"] = "Cached data; awaiting refresh" }
+            if config.agyEnabled, s["Google"] != nil, !s.keys.contains(where: { $0.hasPrefix("Google:") }) {
+                agySourceErrors[.local] = "Cached data; awaiting refresh"
+            }
         }
 
         status = NSStatusBar.system.statusItem(withLength: 26)
@@ -530,15 +559,49 @@ private final class SettingsWindow: NSWindow {
     }
 
     func refreshAntigravity() {
-        guard config.agyEnabled, !refreshingGoogle else { return }
-        refreshingGoogle = true
+        guard config.agyEnabled else { return }
+        for source in configuredAgySources {
+            refreshAntigravitySource(source)
+        }
+    }
+
+    private func refreshAntigravitySource(_ source: AgySource) {
+        guard config.agyEnabled, !refreshingAgySources.contains(source) else { return }
+        refreshingAgySources.insert(source)
         updateRefreshUI()
         let c = config
         Task {
-            let res = await result { try await AntigravityProvider.fetch(c) }
-            apply(res, name: "Google")
-            persistCache()
-            refreshingGoogle = false
+            let res = await result { try await AntigravityProvider.fetch(source: source, config: c) }
+            let stillConfigured: Bool = {
+                guard config.agyEnabled else { return false }
+                switch source {
+                case .local: return true
+                case .remote(let host): return config.agyRemoteHosts.contains(host)
+                }
+            }()
+            if stillConfigured {
+                switch res {
+                case .success(let s):
+                    if let email = s.account?.lowercased() {
+                        let key = Parse.agyAccountKey(email)
+                        if let existing = snapshots[key], existing.captured > s.captured {
+                            // Keep newer snapshot from concurrent source
+                        } else {
+                            snapshots[key] = s
+                        }
+                        snapshots.removeValue(forKey: "Google")
+                        activeAgyAccounts[source] = email
+                        agySourceErrors.removeValue(forKey: source)
+                        errors.removeValue(forKey: "Google")
+                    } else {
+                        agySourceErrors[source] = "\(source.displayName): account could not be verified."
+                    }
+                case .failure(let e):
+                    agySourceErrors[source] = safe(e)
+                }
+                persistCache()
+            }
+            refreshingAgySources.remove(source)
             updateRefreshUI()
             updateIcon()
             refreshPopoverContent()
@@ -587,7 +650,14 @@ private final class SettingsWindow: NSWindow {
     }
 
     func updateIcon() {
-        let value = Parse.gaugeValue(source: config.iconSource, snapshots: snapshots, errors: errors, config: config)
+        let value = Parse.gaugeValue(
+            source: config.iconSource,
+            snapshots: snapshots,
+            errors: errors,
+            config: config,
+            activeAgySources: activeAgyAccounts,
+            agySourceErrors: agySourceErrors
+        )
         let level = QuotaLevel.forPercent(value, healthy: config.greenThreshold, warning: config.orangeThreshold)
         status.button?.image = makeGaugeImage(percent: value, level: level)
         status.button?.needsDisplay = true
@@ -645,9 +715,15 @@ private final class SettingsWindow: NSWindow {
                     break
                 }
             }
-            if mods.subtracting(.capsLock) == .command, key == "q" {
-                self.quit()
-                return nil
+            if mods.subtracting(.capsLock) == .command {
+                if key == "q" {
+                    self.quit()
+                    return nil
+                }
+                if key == "," || event.keyCode == 43 {
+                    self.showSettings()
+                    return nil
+                }
             }
             return event
         }
@@ -662,6 +738,7 @@ private final class SettingsWindow: NSWindow {
             keyMonitor = nil
         }
         headerUpdates.removeAll()
+        agyHeaderUpdates.removeAll()
         resetUpdates.removeAll()
         footerRowView = nil
         popover = nil
@@ -675,9 +752,37 @@ private final class SettingsWindow: NSWindow {
             header.rightLabel.stringValue = text
             header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
         }
+        if !agyHeaderUpdates.isEmpty {
+            let accounts = Dictionary(
+                uniqueKeysWithValues: Parse.agyDisplayAccounts(
+                    snapshots: snapshots,
+                    activeSources: activeAgyAccounts,
+                    sourceErrors: agySourceErrors,
+                    config: config,
+                    now: now
+                ).map { ($0.key, $0) }
+            )
+            for (header, accountKey) in agyHeaderUpdates {
+                guard let account = accounts[accountKey] else { continue }
+                let (text, stale) = agyHeaderStatus(for: account, now: now)
+                header.rightLabel.stringValue = text
+                header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
+            }
+        }
         for (rowView, row) in resetUpdates {
             rowView.updateReset(for: row, creditExpiration: credits?.expiration(in: row, now: now), now: now)
         }
+    }
+
+    private func agyHeaderStatus(for account: AgyDisplayAccount, now: Date = Date()) -> (String, Bool) {
+        let rel = Parse.relativeTime(account.snapshot.captured, now: now)
+        if account.isFresh {
+            if let src = account.activeSource, src != AgySource.local.displayName {
+                return ("\(src) · \(rel)", false)
+            }
+            return (rel, false)
+        }
+        return ("Stale · \(rel)", true)
     }
 
     private func headerTimeStatus(for providerKey: String) -> (String, Bool) {
@@ -699,6 +804,7 @@ private final class SettingsWindow: NSWindow {
         var rows: [NSView] = []
         let now = Date()
         headerUpdates.removeAll(keepingCapacity: true)
+        agyHeaderUpdates.removeAll(keepingCapacity: true)
         resetUpdates.removeAll(keepingCapacity: true)
 
         // 1. Codex
@@ -729,51 +835,75 @@ private final class SettingsWindow: NSWindow {
             rows.append(SeparatorRowView())
         }
 
-        // 2. Gemini & 3. Claude + GPT (Antigravity)
+        // 2. Antigravity (multi-account: active local -> active remote -> inactive cached)
         if config.agyEnabled {
-            let googleSnapshot = snapshots["Google"]
-            let (googleTime, googleStale) = headerTimeStatus(for: "Google")
+            let agyAccounts = Parse.agyDisplayAccounts(
+                snapshots: snapshots,
+                activeSources: activeAgyAccounts,
+                sourceErrors: agySourceErrors,
+                config: config,
+                now: now
+            )
 
-            let geminiHeader = SectionHeaderView(title: "Gemini", rightText: googleTime, stale: googleStale)
-            headerUpdates.append((geminiHeader, "Google"))
-            rows.append(geminiHeader)
-
-            if let s = googleSnapshot {
-                let geminiRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Gemini" })
-                if geminiRows.isEmpty {
-                    rows.append(StatusTextView(text: "Limits unavailable"))
-                } else {
-                    for r in geminiRows {
-                        let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
-                        resetUpdates.append((rowView, r))
-                        rows.append(rowView)
+            if agyAccounts.isEmpty {
+                rows.append(SectionHeaderView(title: "Antigravity", rightText: "", stale: false))
+                rows.append(StatusTextView(text: "No quota data yet"))
+                for source in configuredAgySources {
+                    if let e = agySourceErrors[source] {
+                        rows.append(StatusTextView(text: e, isError: true))
                     }
                 }
+                rows.append(SeparatorRowView())
             } else {
-                rows.append(StatusTextView(text: "No quota data yet"))
-            }
-            rows.append(SeparatorRowView())
+                for (index, account) in agyAccounts.enumerated() {
+                    let (rightText, stale) = agyHeaderStatus(for: account, now: now)
+                    let header = SectionHeaderView(
+                        title: account.displayLabel,
+                        rightText: rightText,
+                        stale: stale,
+                        toolTip: account.email
+                    )
+                    agyHeaderUpdates.append((header, account.key))
+                    rows.append(header)
 
-            // 3. Claude + GPT (no refresh time on header; each row shows its own reset time)
-            rows.append(SectionHeaderView(title: "Claude + GPT", rightText: "", stale: false))
-
-            if let s = googleSnapshot {
-                let claudeRows = sortedRows(s.rows.filter { Parse.group($0.family) == "Claude + GPT" })
-                if claudeRows.isEmpty {
-                    rows.append(StatusTextView(text: "Limits unavailable"))
-                } else {
-                    for r in claudeRows {
-                        let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
-                        resetUpdates.append((rowView, r))
-                        rows.append(rowView)
+                    let geminiRows = sortedRows(account.snapshot.rows.filter { Parse.group($0.family) == "Gemini" })
+                    rows.append(SubSectionLabelView(title: "Gemini"))
+                    if geminiRows.isEmpty {
+                        rows.append(StatusTextView(text: "Limits unavailable"))
+                    } else {
+                        for r in geminiRows {
+                            let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                            resetUpdates.append((rowView, r))
+                            rows.append(rowView)
+                        }
                     }
+
+                    let claudeRows = sortedRows(account.snapshot.rows.filter { Parse.group($0.family) == "Claude + GPT" })
+                    rows.append(SubSectionLabelView(title: "Claude + GPT"))
+                    if claudeRows.isEmpty {
+                        rows.append(StatusTextView(text: "Limits unavailable"))
+                    } else {
+                        for r in claudeRows {
+                            let rowView = QuotaRowView(row: r, config: config, showReset: true, now: now)
+                            resetUpdates.append((rowView, r))
+                            rows.append(rowView)
+                        }
+                    }
+
+                    if let note = account.snapshot.note {
+                        rows.append(StatusTextView(text: note))
+                    }
+
+                    if index == agyAccounts.count - 1 {
+                        for source in configuredAgySources {
+                            if let e = agySourceErrors[source] {
+                                rows.append(StatusTextView(text: e, isError: true))
+                            }
+                        }
+                    }
+                    rows.append(SeparatorRowView())
                 }
-                if let note = s.note { rows.append(StatusTextView(text: note)) }
-            } else {
-                rows.append(StatusTextView(text: "No quota data yet"))
             }
-            if let e = errors["Google"] { rows.append(StatusTextView(text: e, isError: true)) }
-            rows.append(SeparatorRowView())
         }
 
         if !config.codexEnabled && !config.agyEnabled {
@@ -824,6 +954,10 @@ private final class SettingsWindow: NSWindow {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Quit QuotaBar", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem)
@@ -1070,10 +1204,19 @@ private final class SettingsWindow: NSWindow {
             enabled: config.agyEnabled,
             value: config.agyPath,
             placeholder: "Auto-detect (~/.local/bin/agy)",
-            toolTip: "Antigravity CLI path (agy)"
+            toolTip: "Local Antigravity CLI path (agy)"
         )
         agySwitch = aSwitch
         agyPath = aField
+
+        let remoteField = makeField(
+            config.agyRemoteHosts.joined(separator: ", "),
+            placeholder: "Remote SSH hosts (e.g. d20)",
+            toolTip: "Optional comma-separated SSH host aliases from ~/.ssh/config"
+        )
+        remoteField.isHidden = !config.agyEnabled
+        agyRemoteHostsField = remoteField
+        agySection.addArrangedSubview(remoteField)
         stack.addArrangedSubview(agySection)
 
         let saveBtn = NSButton(title: refreshing ? "Refreshing…" : "Save & Refresh", target: self, action: #selector(saveSettings))
@@ -1170,6 +1313,7 @@ private final class SettingsWindow: NSWindow {
 
         authPath?.isHidden = !codexOn
         agyPath?.isHidden = !agyOn
+        agyRemoteHostsField?.isHidden = !agyOn
         actionRow?.isHidden = !codexOn && !agyOn
         resizeSettingsWindow()
 
@@ -1179,7 +1323,10 @@ private final class SettingsWindow: NSWindow {
             errors.removeValue(forKey: "Codex")
             clearCodexResetCredits()
         }
-        if !agyOn { errors.removeValue(forKey: "Google") }
+        if !agyOn {
+            errors.removeValue(forKey: "Google")
+            agySourceErrors.removeAll()
+        }
         persistConfigSilently()
         updateIcon()
         refreshPopoverContent()
@@ -1209,6 +1356,7 @@ private final class SettingsWindow: NSWindow {
         codexSwitch = nil
         agySwitch = nil
         agyPath = nil
+        agyRemoteHostsField = nil
         authPath = nil
         startup = nil
         saveButton = nil
@@ -1234,13 +1382,30 @@ private final class SettingsWindow: NSWindow {
         next.agyEnabled = agySwitch?.state == .on
         next.codexAuthPath = authPath?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? config.codexAuthPath
         next.agyPath = agyPath?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? config.agyPath
+        if let rawRemote = agyRemoteHostsField?.stringValue {
+            next.agyRemoteHosts = Config.parseRemoteHosts(rawRemote)
+        }
         next.launchAtLogin = startup?.state == .on
         next.normalize()
-        if next.agyPath != config.agyPath { snapshots.removeValue(forKey: "Google"); try write(snapshots, to: cacheURL) }
+        agyRemoteHostsField?.stringValue = next.agyRemoteHosts.joined(separator: ", ")
+        let validRemoteSet = Set(next.agyRemoteHosts.map { AgySource.remote($0) })
+        activeAgyAccounts = activeAgyAccounts.filter { source, _ in
+            source == .local || validRemoteSet.contains(source)
+        }
+        agySourceErrors = agySourceErrors.filter { source, _ in
+            source == .local || validRemoteSet.contains(source)
+        }
+        if next.agyPath != config.agyPath {
+            activeAgyAccounts.removeValue(forKey: .local)
+            agySourceErrors.removeValue(forKey: .local)
+        }
         let codexPathChanged = next.codexAuthPath != config.codexAuthPath
         if codexPathChanged { snapshots.removeValue(forKey: "Codex"); try write(snapshots, to: cacheURL) }
         if !next.codexEnabled { errors.removeValue(forKey: "Codex") }
-        if !next.agyEnabled { errors.removeValue(forKey: "Google") }
+        if !next.agyEnabled {
+            errors.removeValue(forKey: "Google")
+            agySourceErrors.removeAll()
+        }
         try write(next, to: configURL)
         let intervalChanged = next.refreshMinutes != config.refreshMinutes
         config = next

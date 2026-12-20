@@ -87,7 +87,15 @@ struct CodexProvider {
     }
 }
 enum AntigravityProvider {
-    private static let timeoutSeconds = 30
+    private static let statusTimeoutSeconds = 12
+    private static let usageTimeoutSeconds = 30
+    private static let remoteTimeoutSeconds = 35
+
+    private struct ProcessResult {
+        let stdout: Data
+        let stderr: Data
+        let exitStatus: Int32
+    }
 
     private static func resolveExecutable(_ configured: String) -> String? {
         let fm = FileManager.default
@@ -110,23 +118,202 @@ enum AntigravityProvider {
         return candidates.first { fm.isExecutableFile(atPath: $0) }
     }
 
+    static func fetch(source: AgySource, config: Config) async throws -> Snapshot {
+        switch source {
+        case .local:
+            return try await fetchLocal(config)
+        case .remote(let host):
+            return try await fetchRemote(host: host, config: config)
+        }
+    }
+
     static func fetch(_ config: Config) async throws -> Snapshot {
+        try await fetchLocal(config)
+    }
+
+    private static func fetchLocal(_ config: Config) async throws -> Snapshot {
         guard let executable = resolveExecutable(config.agyPath) else {
             throw Failure.message("agy CLI not found. Install agy or set its path in Settings.")
         }
-        let output = try await runUsage(executable: executable)
-        return try Parse.agyUsage(output)
-    }
-
-    private static func runUsage(executable: String) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                continuation.resume(with: Result { try readUsage(executable: executable) })
+                continuation.resume(with: Result {
+                    let email = try readLocalAccount(executable: executable)
+                    let usage = try readLocalUsage(executable: executable)
+                    let parsed = try Parse.agyUsage(usage)
+                    return Snapshot(
+                        plan: parsed.plan,
+                        rows: parsed.rows,
+                        captured: parsed.captured,
+                        note: parsed.note,
+                        account: email,
+                        source: AgySource.local.displayName
+                    )
+                })
             }
         }
     }
 
-    private static func readUsage(executable: String) throws -> Data {
+    private static func fetchRemote(host: String, config: Config) async throws -> Snapshot {
+        guard Config.isValidSSHHost(host) else {
+            throw Failure.message("\(host): invalid SSH host alias.")
+        }
+        let sshPath = "/usr/bin/ssh"
+        guard FileManager.default.isExecutableFile(atPath: sshPath) else {
+            throw Failure.message("System ssh client not found at /usr/bin/ssh.")
+        }
+        let remoteCommand = try buildRemoteCommand(configuredPath: config.agyRemotePath)
+        let args = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2",
+            "--", host, remoteCommand
+        ]
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(with: Result {
+                    let res = try runProcess(
+                        executable: sshPath,
+                        arguments: args,
+                        timeoutSeconds: remoteTimeoutSeconds,
+                        label: "ssh:\(host)",
+                        timeoutMessage: "\(host): SSH quota check timed out after \(remoteTimeoutSeconds)s.",
+                        isCompleteOutput: { data in
+                            data.last == 0x0A && (try? Parse.agyRemoteOutput(data, source: host)) != nil
+                        }
+                    )
+                    if res.exitStatus != 0 {
+                        if let parsed = try? Parse.agyRemoteOutput(res.stdout, source: host) {
+                            return parsed
+                        }
+                        throw classifyRemoteError(host: host, exitStatus: res.exitStatus, stdout: res.stdout, stderr: res.stderr)
+                    }
+                    return try Parse.agyRemoteOutput(res.stdout, source: host)
+                })
+            }
+        }
+    }
+
+    private static func buildRemoteCommand(configuredPath: String) throws -> String {
+        let trimmed = configuredPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locateBlock: String
+        if !trimmed.isEmpty {
+            guard !trimmed.contains("'"), !trimmed.contains("\n"), !trimmed.contains("\0") else {
+                throw Failure.message("Invalid remote agy path in Settings.")
+            }
+            locateBlock = "AGY='\(trimmed)'; [ -x \"$AGY\" ] || { echo QUOTABAR_AGY_NOT_FOUND >&2; exit 127; }"
+        } else {
+            locateBlock = """
+            AGY=""
+            for p in "$HOME/.local/bin/agy" /usr/local/bin/agy /opt/homebrew/bin/agy "$HOME/bin/agy"; do
+              if [ -x "$p" ]; then AGY="$p"; break; fi
+            done
+            if [ -z "$AGY" ]; then AGY=$(command -v agy 2>/dev/null || true); fi
+            [ -n "$AGY" ] && [ -x "$AGY" ] || { echo QUOTABAR_AGY_NOT_FOUND >&2; exit 127; }
+            """
+        }
+        return """
+        \(locateBlock)
+        OK=0
+        for _i in 1 2 3; do
+          if "$AGY" login --status; then OK=1; break; fi
+          sleep 1
+        done
+        [ "$OK" -eq 1 ] || exit 1
+        printf '\\n\(Parse.agyRemoteDelimiter)\\n'
+        "$AGY" usage --json || { sleep 1; "$AGY" usage --json; }
+        """
+    }
+
+    private static func classifyRemoteError(host: String, exitStatus: Int32, stdout: Data, stderr: Data) -> Failure {
+        let text = ((String(data: stderr, encoding: .utf8) ?? "") + "\n" + (String(data: stdout, encoding: .utf8) ?? "")).lowercased()
+        if exitStatus == 127 || text.contains("quotabar_agy_not_found") {
+            return Failure.message("\(host): agy CLI not found on remote host.")
+        }
+        if exitStatus == 255 {
+            if text.contains("timed out") {
+                return Failure.message("\(host): SSH connection timed out.")
+            }
+            if text.contains("permission denied") || text.contains("host key verification failed") {
+                return Failure.message("\(host): SSH authentication failed.")
+            }
+            if text.contains("could not resolve") || text.contains("no route") || text.contains("connection refused") {
+                return Failure.message("\(host): remote host unreachable.")
+            }
+            return Failure.message("\(host): SSH connection failed.")
+        }
+        if text.contains("could not verify saved credentials") || text.contains("oauth2") || text.contains("eof") {
+            return Failure.message("\(host): network error verifying remote agy account.")
+        }
+        if text.contains("not signed in") || text.contains("login") || text.contains("sign in") {
+            return Failure.message("\(host): agy is not signed in on remote host.")
+        }
+        return Failure.message("\(host): remote agy check failed (exit \(exitStatus)).")
+    }
+
+    private static func readLocalAccount(executable: String) throws -> String {
+        var lastResult: ProcessResult?
+        for attempt in 0..<2 {
+            let res = try runProcess(
+                executable: executable,
+                arguments: ["login", "--status"],
+                timeoutSeconds: statusTimeoutSeconds,
+                label: "local:status",
+                timeoutMessage: "agy login status timed out after \(statusTimeoutSeconds) seconds."
+            )
+            lastResult = res
+            let combined = (String(data: res.stdout, encoding: .utf8) ?? "") + "\n" + (String(data: res.stderr, encoding: .utf8) ?? "")
+            if res.exitStatus == 0, let email = Parse.agyAccountEmail(combined) {
+                return email
+            }
+            let lower = combined.lowercased()
+            if lower.contains("not signed in") || lower.contains("sign in") || attempt == 1 {
+                break
+            }
+        }
+        let errText = (String(data: lastResult?.stderr ?? Data(), encoding: .utf8) ?? "").lowercased()
+        if errText.contains("not signed in") || errText.contains("sign in") || errText.contains("login") {
+            throw Failure.message("agy is not signed in. Run agy in terminal, then refresh.")
+        }
+        throw Failure.message("Could not verify local agy account. Check agy login and network.")
+    }
+
+    private static func readLocalUsage(executable: String) throws -> Data {
+        let res = try runProcess(
+            executable: executable,
+            arguments: ["usage", "--json"],
+            timeoutSeconds: usageTimeoutSeconds,
+            label: "local:usage",
+            timeoutMessage: "agy usage timed out after \(usageTimeoutSeconds) seconds.",
+            isCompleteOutput: { data in
+                data.last == 0x0A && (try? Parse.agyUsage(data)) != nil
+            }
+        )
+        if res.exitStatus != 0 {
+            if !res.stdout.isEmpty, (try? Parse.agyUsage(res.stdout)) != nil {
+                return res.stdout
+            }
+            let errorText = (String(data: res.stderr, encoding: .utf8) ?? "").lowercased()
+            if errorText.contains("login") || errorText.contains("auth") || errorText.contains("sign in") {
+                throw Failure.message("agy is not signed in. Run agy in terminal, then refresh.")
+            }
+            throw Failure.message("agy usage failed (exit \(res.exitStatus)). Check agy login and network.")
+        }
+        guard !res.stdout.isEmpty else {
+            throw Failure.message("agy returned no quota data. Check agy login.")
+        }
+        return res.stdout
+    }
+
+    private static func runProcess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: Int,
+        label: String,
+        timeoutMessage: String,
+        isCompleteOutput: ((Data) -> Bool)? = nil
+    ) throws -> ProcessResult {
         let started = DispatchTime.now()
         let environment = ProcessInfo.processInfo.environment
         let proxyEnvironment = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
@@ -135,7 +322,7 @@ enum AntigravityProvider {
         let systemHTTPSEnabled = (systemProxy?[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["usage", "--json"]
+        process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         let output = Pipe()
         let errors = Pipe()
@@ -143,7 +330,14 @@ enum AntigravityProvider {
         process.standardError = errors
 
         let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
+        let exitLock = NSLock()
+        var processDidExit = false
+        process.terminationHandler = { _ in
+            exitLock.lock()
+            processDidExit = true
+            exitLock.unlock()
+            exited.signal()
+        }
 
         let readHandles = [output.fileHandleForReading, errors.fileHandleForReading]
         defer { for handle in readHandles { try? handle.close() } }
@@ -155,7 +349,7 @@ enum AntigravityProvider {
         var elapsedBeforeCleanup: UInt64?
         defer {
             let elapsed = elapsedBeforeCleanup ?? (DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
-            usageLog.notice("agy pid=\(processID) stage=\(stage, privacy: .public) elapsed_ms=\(elapsed) limit_s=\(timeoutSeconds) inherited_proxy_env=\(proxyEnvironment) system_https_proxy=\(systemHTTPSEnabled) open_pipes=\(openPipes) stdout_bytes=\(captured[0].count) stderr_bytes=\(captured[1].count) exit=\(exitStatus)")
+            usageLog.notice("agy label=\(label, privacy: .public) pid=\(processID) stage=\(stage, privacy: .public) elapsed_ms=\(elapsed) limit_s=\(timeoutSeconds) inherited_proxy_env=\(proxyEnvironment) system_https_proxy=\(systemHTTPSEnabled) open_pipes=\(openPipes) stdout_bytes=\(captured[0].count) stderr_bytes=\(captured[1].count) exit=\(exitStatus)")
         }
         let readFailure = Failure.message("Failed to read agy quota output.")
         var descriptors = try readHandles.map { handle -> pollfd in
@@ -169,8 +363,10 @@ enum AntigravityProvider {
         do {
             try process.run()
         } catch {
-            throw Failure.message("Failed to launch agy CLI. Check path in Settings.")
+            throw Failure.message("Failed to launch \(label). Check path and configuration.")
         }
+        try? output.fileHandleForWriting.close()
+        try? errors.fileHandleForWriting.close()
         // On macOS, Process launches the child in a new group named by its PID.
         // The group remains addressable if the child exits before its descendants.
         processID = process.processIdentifier
@@ -184,10 +380,13 @@ enum AntigravityProvider {
             if process.isRunning { _ = exited.wait(timeout: .now() + .milliseconds(250)) }
         }
 
-        let timeout = Failure.message("agy usage timed out after \(timeoutSeconds) seconds.")
+        let timeout = Failure.message(timeoutMessage)
         let outputLimit = 2_000_000
         let errorLimit = 65_536
         var buffer = [UInt8](repeating: 0, count: 8_192)
+        var completeOutputSince: UInt64?
+        let completeGraceNs: UInt64 = 1_500_000_000
+        var finishedEarlyWithCompleteOutput = false
         stage = "read_output"
         while openPipes > 0 {
             let now = DispatchTime.now().uptimeNanoseconds
@@ -195,11 +394,23 @@ enum AntigravityProvider {
                 stage = "timeout_read_output"
                 throw timeout
             }
-            let remaining = deadline.uptimeNanoseconds - now
-            let ready = poll(&descriptors, nfds_t(descriptors.count), Int32((remaining + 999_999) / 1_000_000))
+            exitLock.lock()
+            let exitedNow = processDidExit
+            exitLock.unlock()
+            if let since = completeOutputSince, now - since >= completeGraceNs {
+                finishedEarlyWithCompleteOutput = true
+                stage = "complete_output_grace"
+                break
+            }
+            let remainingMs = Int32(min(UInt64(Int32.max), (deadline.uptimeNanoseconds - now + 999_999) / 1_000_000))
+            let pollMs = exitedNow ? min(remainingMs, 50) : min(remainingMs, 100)
+            let ready = poll(&descriptors, nfds_t(descriptors.count), pollMs)
             if ready == 0 {
-                stage = "timeout_read_output"
-                throw timeout
+                if exitedNow {
+                    // Process exited and no further buffered bytes are pending (e.g. descendant kept pipe open).
+                    break
+                }
+                continue
             }
             if ready < 0 {
                 if errno == EINTR { continue }
@@ -217,6 +428,9 @@ enum AntigravityProvider {
                             throw Failure.message("agy quota response too large")
                         }
                         captured[0].append(contentsOf: buffer.prefix(count))
+                        if completeOutputSince == nil, let check = isCompleteOutput, check(captured[0]) {
+                            completeOutputSince = DispatchTime.now().uptimeNanoseconds
+                        }
                     } else {
                         captured[1].append(contentsOf: buffer.prefix(min(count, errorLimit - captured[1].count)))
                     }
@@ -226,23 +440,15 @@ enum AntigravityProvider {
             }
         }
 
+        if finishedEarlyWithCompleteOutput {
+            return ProcessResult(stdout: captured[0], stderr: captured[1], exitStatus: 0)
+        }
         guard exited.wait(timeout: deadline) == .success else {
             stage = "timeout_wait_exit"
             throw timeout
         }
         exitStatus = process.terminationStatus
         stage = "exited"
-        guard exitStatus == 0 else {
-            let errorText = (String(data: captured[1], encoding: .utf8) ?? "").lowercased()
-            if errorText.contains("login") || errorText.contains("auth") || errorText.contains("sign in") {
-                throw Failure.message("agy is not signed in. Run agy in terminal, then refresh.")
-            }
-            throw Failure.message("agy usage failed (exit \(process.terminationStatus)). Check agy login and network.")
-        }
-        guard !captured[0].isEmpty else {
-            throw Failure.message("agy returned no quota data. Check agy login.")
-        }
-        stage = "output_received"
-        return captured[0]
+        return ProcessResult(stdout: captured[0], stderr: captured[1], exitStatus: exitStatus)
     }
 }

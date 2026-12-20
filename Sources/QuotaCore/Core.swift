@@ -77,6 +77,36 @@ public enum ResetProximity: Equatable, Sendable {
     }
 }
 
+public enum AgySource: Hashable, Sendable {
+    case local
+    case remote(String)
+
+    public var displayName: String {
+        switch self {
+        case .local: return "Local"
+        case .remote(let host): return host
+        }
+    }
+}
+
+public struct AgyDisplayAccount: Equatable, Sendable {
+    public let key: String
+    public let email: String?
+    public let displayLabel: String
+    public let snapshot: Snapshot
+    public let activeSource: String?
+    public let isFresh: Bool
+
+    public init(key: String, email: String?, displayLabel: String, snapshot: Snapshot, activeSource: String?, isFresh: Bool) {
+        self.key = key
+        self.email = email
+        self.displayLabel = displayLabel
+        self.snapshot = snapshot
+        self.activeSource = activeSource
+        self.isFresh = isFresh
+    }
+}
+
 public struct Config: Codable, Sendable {
     public static let allowedRefreshMinutes = [5, 10, 15, 30]
 
@@ -90,13 +120,39 @@ public struct Config: Codable, Sendable {
     public var agyEnabled = true
     public var codexAuthPath = ""
     public var agyPath = ""
+    public var agyRemoteHosts: [String] = []
+    public var agyRemotePath = ""
 
     public var refreshSeconds: Int { refreshMinutes * 60 }
+
+    public static func isValidSSHHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.count <= 128, !host.hasPrefix("-") else { return false }
+        return host.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2D || v == 0x2E || v == 0x5F || v == 0x40 // - . _ @
+        }
+    }
+
+    public static func parseRemoteHosts(_ raw: String) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for token in raw.split(whereSeparator: { $0 == "," || $0.isWhitespace }) {
+            let host = String(token)
+            if isValidSSHHost(host), seen.insert(host).inserted {
+                result.append(host)
+            }
+        }
+        return result
+    }
 
     public init() {}
     enum CodingKeys: String, CodingKey {
         case refreshMinutes, greenThreshold, orangeThreshold, iconSource, theme
         case launchAtLogin, codexEnabled, agyEnabled, codexAuthPath, agyPath
+        case agyRemoteHosts, agyRemotePath
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -110,11 +166,23 @@ public struct Config: Codable, Sendable {
         agyEnabled = try c.decodeIfPresent(Bool.self, forKey: .agyEnabled) ?? true
         codexAuthPath = try c.decodeIfPresent(String.self, forKey: .codexAuthPath) ?? ""
         agyPath = try c.decodeIfPresent(String.self, forKey: .agyPath) ?? ""
+        agyRemoteHosts = try c.decodeIfPresent([String].self, forKey: .agyRemoteHosts) ?? []
+        agyRemotePath = try c.decodeIfPresent(String.self, forKey: .agyRemotePath) ?? ""
     }
     public mutating func normalize() {
         if !Self.allowedRefreshMinutes.contains(refreshMinutes) { refreshMinutes = 10 }
         greenThreshold = min(100, max(0, greenThreshold))
         orangeThreshold = min(greenThreshold, max(0, orangeThreshold))
+        var clean: [String] = []
+        var seen = Set<String>()
+        for raw in agyRemoteHosts {
+            let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.isValidSSHHost(host), seen.insert(host).inserted {
+                clean.append(host)
+            }
+        }
+        agyRemoteHosts = clean
+        agyRemotePath = agyRemotePath.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 public struct Quota: Codable, Equatable, Sendable {
@@ -138,13 +206,16 @@ public struct Quota: Codable, Equatable, Sendable {
         shortWindow == "5h" || id.lowercased().contains("5h") || id == "primary_window"
     }
 }
-public struct Snapshot: Codable, Sendable {
+public struct Snapshot: Codable, Equatable, Sendable {
     public let plan: String?
     public let rows: [Quota]
     public let captured: Date
     public let note: String?
-    public init(plan: String?, rows: [Quota], captured: Date = Date(), note: String? = nil) {
+    public let account: String?
+    public let source: String?
+    public init(plan: String?, rows: [Quota], captured: Date = Date(), note: String? = nil, account: String? = nil, source: String? = nil) {
         self.plan = plan; self.rows = rows; self.captured = captured; self.note = note
+        self.account = account; self.source = source
     }
 }
 public struct CodexResetCredits: Sendable {
@@ -313,15 +384,170 @@ public enum Parse {
         if seconds < 86400 { return "\(Int(seconds / 3600))h ago" }
         return "\(Int(seconds / 86400))d ago"
     }
-    public static func gaugeValue(source: IconSource, snapshots: [String: Snapshot], errors: [String: String], config: Config, now: Date = Date()) -> Double? {
+    public static let agyRemoteDelimiter = "---QUOTABAR_USAGE_JSON---"
+
+    public static func agyAccountKey(_ email: String) -> String {
+        "Google:\(email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    public static func agyEmail(fromKey key: String) -> String? {
+        guard key.hasPrefix("Google:") else { return nil }
+        let suffix = String(key.dropFirst("Google:".count))
+        return suffix.isEmpty ? nil : suffix
+    }
+
+    public static func agyAccountEmail(_ output: String) -> String? {
+        let marker = "signed in as "
+        let trimSet = CharacterSet(charactersIn: ".,;:()[]<>\"'")
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let range = line.range(of: marker, options: [.caseInsensitive]) else { continue }
+            let rest = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            guard let token = rest.split(whereSeparator: \.isWhitespace).first else { continue }
+            let candidate = String(token).trimmingCharacters(in: trimSet).lowercased()
+            let parts = candidate.split(separator: "@", omittingEmptySubsequences: false)
+            if parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty, parts[1].contains(".") {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    public static func agyRemoteOutput(_ data: Data, source: String) throws -> Snapshot {
+        guard let text = String(data: data, encoding: .utf8),
+              let splitRange = text.range(of: agyRemoteDelimiter) else {
+            throw Failure.message("\(source): unexpected remote agy output.")
+        }
+        let statusPart = String(text[..<splitRange.lowerBound])
+        let usagePart = String(text[splitRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let email = agyAccountEmail(statusPart) else {
+            throw Failure.message("\(source): agy is not signed in or account could not be verified.")
+        }
+        guard !usagePart.isEmpty else {
+            throw Failure.message("\(source): agy returned no quota data.")
+        }
+        let parsed = try agyUsage(Data(usagePart.utf8))
+        return Snapshot(plan: parsed.plan, rows: parsed.rows, captured: parsed.captured, note: parsed.note, account: email, source: source)
+    }
+
+    public static func agyDisplayAccounts(
+        snapshots: [String: Snapshot],
+        activeSources: [AgySource: String],
+        sourceErrors: [AgySource: String],
+        config: Config,
+        now: Date = Date()
+    ) -> [AgyDisplayAccount] {
+        let maxAge = Double(config.refreshSeconds * 2)
+        let orderedSources: [AgySource] = [.local] + config.agyRemoteHosts.map { .remote($0) }
+
+        var keys = snapshots.keys.filter { $0.hasPrefix("Google:") }
+        if keys.isEmpty, snapshots["Google"] != nil {
+            keys = ["Google"]
+        }
+        if config.agyRemoteHosts.isEmpty {
+            let localEmail = activeSources[.local]?.lowercased()
+            keys = keys.filter { key in
+                guard let snap = snapshots[key] else { return false }
+                if let localEmail, agyEmail(fromKey: key) == localEmail { return true }
+                guard let src = snap.source, !src.isEmpty else { return true }
+                return src == AgySource.local.displayName
+            }
+        }
+
+        // Map email -> (bestActiveSource, priorityIndex, isFresh)
+        var activeInfo: [String: (source: AgySource, priority: Int, fresh: Bool)] = [:]
+        for (idx, src) in orderedSources.enumerated() {
+            guard let email = activeSources[src]?.lowercased() else { continue }
+            let key = agyAccountKey(email)
+            let snap = snapshots[key]
+            let isFresh = sourceErrors[src] == nil && snap != nil && now.timeIntervalSince(snap!.captured) <= maxAge
+            if let existing = activeInfo[email] {
+                if !existing.fresh && isFresh {
+                    activeInfo[email] = (src, idx, true)
+                }
+            } else {
+                activeInfo[email] = (src, idx, isFresh)
+            }
+        }
+
+        // Compute short labels; disambiguate colliding local-parts with full email
+        let emails = keys.compactMap { agyEmail(fromKey: $0) }
+        var localPartCounts: [String: Int] = [:]
+        for email in emails {
+            let localPart = email.split(separator: "@").first.map(String.init) ?? email
+            localPartCounts[localPart, default: 0] += 1
+        }
+
+        var entries: [(account: AgyDisplayAccount, priority: Int)] = []
+        for key in keys {
+            guard let snap = snapshots[key] else { continue }
+            let email = agyEmail(fromKey: key) ?? snap.account?.lowercased()
+            let label: String
+            if let email {
+                let localPart = email.split(separator: "@").first.map(String.init) ?? email
+                label = (localPartCounts[localPart] ?? 0) > 1 ? email : localPart
+            } else {
+                label = "Antigravity"
+            }
+
+            if let email, let info = activeInfo[email] {
+                entries.append((
+                    AgyDisplayAccount(key: key, email: email, displayLabel: label, snapshot: snap, activeSource: info.source.displayName, isFresh: info.fresh),
+                    info.priority
+                ))
+            } else {
+                let legacyFresh = email == nil && sourceErrors[.local] == nil && now.timeIntervalSince(snap.captured) <= maxAge
+                entries.append((
+                    AgyDisplayAccount(key: key, email: email, displayLabel: label, snapshot: snap, activeSource: nil, isFresh: legacyFresh),
+                    Int.max
+                ))
+            }
+        }
+
+        entries.sort { a, b in
+            if a.priority != b.priority { return a.priority < b.priority }
+            if a.account.snapshot.captured != b.account.snapshot.captured {
+                return a.account.snapshot.captured > b.account.snapshot.captured
+            }
+            return a.account.key < b.account.key
+        }
+        return entries.map(\.account)
+    }
+
+    public static func gaugeValue(
+        source: IconSource,
+        snapshots: [String: Snapshot],
+        errors: [String: String],
+        config: Config,
+        activeAgySources: [AgySource: String] = [:],
+        agySourceErrors: [AgySource: String] = [:],
+        now: Date = Date()
+    ) -> Double? {
         let maxAge = Double(config.refreshSeconds * 2)
         func fresh(_ key: String) -> Snapshot? {
             guard errors[key] == nil, let s = snapshots[key], now.timeIntervalSince(s.captured) <= maxAge else { return nil }
             return s
         }
         let codex5h = config.codexEnabled ? fresh("Codex")?.rows.first(where: { $0.isFiveHour })?.remaining : nil
-        let googleRows = config.agyEnabled ? (fresh("Google")?.rows ?? []) : []
-        let gemini5h = googleRows.first(where: { group($0.family) == "Gemini" && $0.isFiveHour })?.remaining
+
+        var gemini5h: Double? = nil
+        if config.agyEnabled {
+            let orderedSources: [AgySource] = [.local] + config.agyRemoteHosts.map { .remote($0) }
+            var selectedSnapshot: Snapshot? = nil
+            for src in orderedSources {
+                guard agySourceErrors[src] == nil,
+                      let email = activeAgySources[src]?.lowercased(),
+                      let s = snapshots[agyAccountKey(email)],
+                      now.timeIntervalSince(s.captured) <= maxAge else { continue }
+                selectedSnapshot = s
+                break
+            }
+            if selectedSnapshot == nil && activeAgySources.isEmpty {
+                selectedSnapshot = fresh("Google")
+            }
+            gemini5h = selectedSnapshot?.rows.first(where: { group($0.family) == "Gemini" && $0.isFiveHour })?.remaining
+        }
+
         switch source {
         case .codex: return codex5h
         case .gemini: return gemini5h

@@ -235,12 +235,164 @@ final class QuotaCoreTests: XCTestCase {
             cfg.theme = theme
             cfg.refreshMinutes = 15
             cfg.codexEnabled = false
+            cfg.agyRemoteHosts = ["d20", " -bad", "d20", "agx_2", "bad;rm"]
+            cfg.normalize()
+            XCTAssertEqual(cfg.agyRemoteHosts, ["d20", "agx_2"])
             let encoded = try JSONEncoder().encode(cfg)
             let decoded = try JSONDecoder().decode(Config.self, from: encoded)
             XCTAssertEqual(decoded.theme, theme)
             XCTAssertEqual(decoded.refreshMinutes, 15)
             XCTAssertFalse(decoded.codexEnabled)
             XCTAssertTrue(decoded.agyEnabled)
+            XCTAssertEqual(decoded.agyRemoteHosts, ["d20", "agx_2"])
         }
+    }
+
+    func testSSHHostValidationAndParsing() {
+        XCTAssertTrue(Config.isValidSSHHost("d20"))
+        XCTAssertTrue(Config.isValidSSHHost("user@100.120.102.11"))
+        XCTAssertTrue(Config.isValidSSHHost("agx-01.local"))
+        XCTAssertFalse(Config.isValidSSHHost(""))
+        XCTAssertFalse(Config.isValidSSHHost("-oProxyCommand=id"))
+        XCTAssertFalse(Config.isValidSSHHost("d20;whoami"))
+        XCTAssertFalse(Config.isValidSSHHost("d20 $(id)"))
+        XCTAssertFalse(Config.isValidSSHHost("host with space"))
+
+        XCTAssertEqual(
+            Config.parseRemoteHosts("d20, -bad, d20-alt  d20, bad;cmd"),
+            ["d20", "d20-alt"]
+        )
+    }
+
+    func testAgyAccountEmailAndRemoteOutputParsing() throws {
+        XCTAssertEqual(
+            Parse.agyAccountEmail("Signed in as QuietJason@gmail.com (Google OAuth).\n"),
+            "quietjason@gmail.com"
+        )
+        XCTAssertEqual(
+            Parse.agyAccountEmail("  signed in as alt.user@example.org.\n"),
+            "alt.user@example.org"
+        )
+        XCTAssertNil(Parse.agyAccountEmail("Not signed in."))
+        XCTAssertNil(Parse.agyAccountEmail("Error: Post \"https://oauth2.googleapis.com/token\": EOF"))
+
+        let usageJSON = #"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.85,"reset_time":"2026-12-20T05:14:19Z"}]}]}}}"#
+        let combined = "Signed in as quietjason@gmail.com (Google OAuth).\n\(Parse.agyRemoteDelimiter)\n\(usageJSON)"
+        let snap = try Parse.agyRemoteOutput(data(combined), source: "d20")
+        XCTAssertEqual(snap.account, "quietjason@gmail.com")
+        XCTAssertEqual(snap.source, "d20")
+        XCTAssertEqual(snap.rows.first?.remaining ?? -1, 85, accuracy: 0.001)
+
+        // AC-6: Missing/failed login status must throw even when usage JSON is valid (never overwrite wrong bucket)
+        let missingAuth = "Error: EOF\n\(Parse.agyRemoteDelimiter)\n\(usageJSON)"
+        XCTAssertThrowsError(try Parse.agyRemoteOutput(data(missingAuth), source: "d20"))
+
+        // Missing delimiter must throw
+        XCTAssertThrowsError(try Parse.agyRemoteOutput(data(usageJSON), source: "d20"))
+    }
+
+    func testMultiAccountDisplayOrderingDedupAndGaugePriority() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var config = Config()
+        config.agyRemoteHosts = ["d20"]
+
+        func makeSnap(_ email: String, gemini5h: Double, captured: Date, source: String) -> Snapshot {
+            Snapshot(
+                plan: nil,
+                rows: [Quota(id: "gemini-5h", family: "Gemini", window: "5h", remaining: gemini5h, reset: captured.addingTimeInterval(3600))],
+                captured: captured,
+                account: email,
+                source: source
+            )
+        }
+
+        let snapA = makeSnap("alpha@gmail.com", gemini5h: 40, captured: now, source: "d20")
+        let snapB = makeSnap("beta@gmail.com", gemini5h: 90, captured: now, source: "Local")
+        let snapC = makeSnap("gamma@gmail.com", gemini5h: 15, captured: now.addingTimeInterval(-7200), source: "d20")
+
+        let snapshots: [String: Snapshot] = [
+            Parse.agyAccountKey("alpha@gmail.com"): snapA,
+            Parse.agyAccountKey("beta@gmail.com"): snapB,
+            Parse.agyAccountKey("gamma@gmail.com"): snapC
+        ]
+        let active: [AgySource: String] = [
+            .remote("d20"): "alpha@gmail.com",
+            .local: "beta@gmail.com"
+        ]
+
+        // Local active first, remote active second, inactive cached last (stale)
+        let list = Parse.agyDisplayAccounts(snapshots: snapshots, activeSources: active, sourceErrors: [:], config: config, now: now)
+        XCTAssertEqual(list.map(\.email), ["beta@gmail.com", "alpha@gmail.com", "gamma@gmail.com"])
+        XCTAssertEqual(list.map(\.displayLabel), ["beta", "alpha", "gamma"])
+        XCTAssertEqual(list[0].activeSource, "Local")
+        XCTAssertTrue(list[0].isFresh)
+        XCTAssertEqual(list[1].activeSource, "d20")
+        XCTAssertTrue(list[1].isFresh)
+        XCTAssertNil(list[2].activeSource)
+        XCTAssertFalse(list[2].isFresh)
+
+        // Gauge prioritizes fresh local (beta: 90%) over remote (alpha: 40%)
+        XCTAssertEqual(
+            Parse.gaugeValue(source: .gemini, snapshots: snapshots, errors: [:], config: config, activeAgySources: active, agySourceErrors: [:], now: now) ?? -1,
+            90, accuracy: 0.001
+        )
+
+        // Fallback: When local errors, gauge falls back to fresh remote (alpha: 40%)
+        let localErr: [AgySource: String] = [.local: "agy not signed in"]
+        XCTAssertEqual(
+            Parse.gaugeValue(source: .gemini, snapshots: snapshots, errors: [:], config: config, activeAgySources: active, agySourceErrors: localErr, now: now) ?? -1,
+            40, accuracy: 0.001
+        )
+
+        // Same account on both Local and d20 deduplicates into one entry prioritized as Local
+        let sameActive: [AgySource: String] = [.remote("d20"): "alpha@gmail.com", .local: "alpha@gmail.com"]
+        let dedup = Parse.agyDisplayAccounts(
+            snapshots: [Parse.agyAccountKey("alpha@gmail.com"): snapA],
+            activeSources: sameActive,
+            sourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(dedup.count, 1)
+        XCTAssertEqual(dedup[0].activeSource, "Local")
+        XCTAssertTrue(dedup[0].isFresh)
+
+        // When no remote SSH hosts are configured, remote-sourced cached snapshots are hidden
+        var localOnlyConfig = Config()
+        localOnlyConfig.agyRemoteHosts = []
+        let localOnlyList = Parse.agyDisplayAccounts(
+            snapshots: snapshots,
+            activeSources: [.local: "beta@gmail.com"],
+            sourceErrors: [:],
+            config: localOnlyConfig,
+            now: now
+        )
+        XCTAssertEqual(localOnlyList.map(\.email), ["beta@gmail.com"])
+
+        // Colliding local-parts disambiguate with full email
+        let colliding: [String: Snapshot] = [
+            Parse.agyAccountKey("jason@gmail.com"): makeSnap("jason@gmail.com", gemini5h: 50, captured: now, source: "d20"),
+            Parse.agyAccountKey("jason@work.com"): makeSnap("jason@work.com", gemini5h: 80, captured: now.addingTimeInterval(-60), source: "Local")
+        ]
+        let disambiguated = Parse.agyDisplayAccounts(
+            snapshots: colliding,
+            activeSources: [.remote("d20"): "jason@gmail.com"],
+            sourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(disambiguated.map(\.displayLabel), ["jason@gmail.com", "jason@work.com"])
+
+        // Startup state (no active sources verified yet): cached accounts stay visible, sorted newest-first, marked stale
+        let startupCached = Parse.agyDisplayAccounts(
+            snapshots: snapshots,
+            activeSources: [:],
+            sourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(startupCached.count, 3)
+        XCTAssertTrue(startupCached.allSatisfy { !$0.isFresh && $0.activeSource == nil })
+        XCTAssertEqual(startupCached.last?.email, "gamma@gmail.com")
     }
 }

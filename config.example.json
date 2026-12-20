@@ -1,6 +1,8 @@
 {
   "agyEnabled": true,
   "agyPath": "",
+  "agyRemoteHosts": [],
+  "agyRemotePath": "",
   "codexAuthPath": "",
   "codexEnabled": true,
   "greenThreshold": 70,
