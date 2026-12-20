@@ -89,7 +89,7 @@ struct CodexProvider {
 enum AntigravityProvider {
     private static let statusTimeoutSeconds = 12
     private static let usageTimeoutSeconds = 30
-    private static let remoteTimeoutSeconds = 35
+    private static let remoteTimeoutSeconds = 45
 
     private struct ProcessResult {
         let stdout: Data
@@ -222,12 +222,19 @@ enum AntigravityProvider {
         done
         [ "$OK" -eq 1 ] || exit 1
         printf '\\n\(Parse.agyRemoteDelimiter)\\n'
-        "$AGY" usage --json || { sleep 1; "$AGY" usage --json; }
+        for _i in 1 2 3; do
+          if "$AGY" usage --json; then exit 0; fi
+          sleep 1
+        done
+        exit 1
         """
     }
 
     private static func classifyRemoteError(host: String, exitStatus: Int32, stdout: Data, stderr: Data) -> Failure {
-        let text = ((String(data: stderr, encoding: .utf8) ?? "") + "\n" + (String(data: stdout, encoding: .utf8) ?? "")).lowercased()
+        let stdoutText = String(data: stdout, encoding: .utf8) ?? ""
+        let stderrText = String(data: stderr, encoding: .utf8) ?? ""
+        let text = (stderrText + "\n" + stdoutText).lowercased()
+        let passedLogin = stdoutText.contains(Parse.agyRemoteDelimiter)
         if exitStatus == 127 || text.contains("quotabar_agy_not_found") {
             return Failure.message("\(host): agy CLI not found on remote host.")
         }
@@ -243,7 +250,23 @@ enum AntigravityProvider {
             }
             return Failure.message("\(host): SSH connection failed.")
         }
-        if text.contains("could not verify saved credentials") || text.contains("oauth2") || text.contains("eof") {
+        let isNetworkError = text.contains("could not verify saved credentials")
+            || text.contains("oauth2")
+            || text.contains("eof")
+            || text.contains("timed out")
+            || text.contains("timeout")
+            || text.contains("connection reset")
+            || text.contains("tls")
+        if passedLogin {
+            if isNetworkError {
+                return Failure.message("\(host): network error fetching remote agy quota.")
+            }
+            if text.contains("not signed in") || text.contains("login") || text.contains("sign in") || text.contains("auth") {
+                return Failure.message("\(host): agy is not signed in on remote host.")
+            }
+            return Failure.message("\(host): remote agy usage failed (exit \(exitStatus)).")
+        }
+        if isNetworkError {
             return Failure.message("\(host): network error verifying remote agy account.")
         }
         if text.contains("not signed in") || text.contains("login") || text.contains("sign in") {

@@ -395,4 +395,110 @@ final class QuotaCoreTests: XCTestCase {
         XCTAssertTrue(startupCached.allSatisfy { !$0.isFresh && $0.activeSource == nil })
         XCTAssertEqual(startupCached.last?.email, "gamma@gmail.com")
     }
+
+    func testMenuOpenRefreshPlanLow5hAndStale() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var config = Config()
+        config.refreshMinutes = 10
+        config.agyRemoteHosts = ["d20"]
+
+        func codexSnap(fiveHour: Double?, weekly: Double = 80, captured: Date = now) -> Snapshot {
+            Snapshot(plan: "plus", rows: [
+                Quota(id: "primary_window", family: "Codex", window: "5h", remaining: fiveHour, reset: nil),
+                Quota(id: "secondary_window", family: "Codex", window: "1w", remaining: weekly, reset: nil)
+            ], captured: captured)
+        }
+        func agySnap(_ email: String, gemini5h: Double?, claude5h: Double?, captured: Date = now, source: String) -> Snapshot {
+            Snapshot(plan: nil, rows: [
+                Quota(id: "gemini-5h", family: "Gemini", window: "5h", remaining: gemini5h, reset: nil),
+                Quota(id: "gemini-weekly", family: "Gemini", window: "1w", remaining: 20, reset: nil),
+                Quota(id: "3p-5h", family: "Claude + GPT", window: "5h", remaining: claude5h, reset: nil)
+            ], captured: captured, account: email, source: source)
+        }
+
+        let active: [AgySource: String] = [.local: "local@gmail.com", .remote("d20"): "remote@gmail.com"]
+        let healthySnapshots: [String: Snapshot] = [
+            "Codex": codexSnap(fiveHour: 50, weekly: 20),
+            Parse.agyAccountKey("local@gmail.com"): agySnap("local@gmail.com", gemini5h: 80, claude5h: 50, source: "Local"),
+            Parse.agyAccountKey("remote@gmail.com"): agySnap("remote@gmail.com", gemini5h: 60, claude5h: nil, source: "d20")
+        ]
+
+        // All fresh and >= 50% (weekly < 50% does not trigger) -> nothing refreshes
+        let idle = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-120),
+            snapshots: healthySnapshots,
+            errors: [:],
+            activeAgySources: active,
+            agySourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(idle, MenuOpenRefreshPlan(refreshAll: false, refreshCodex: false, agySources: []))
+
+        // Remote account has Claude 5h < 50% -> refreshes only d20
+        var lowRemoteSnapshots = healthySnapshots
+        lowRemoteSnapshots[Parse.agyAccountKey("remote@gmail.com")] = agySnap("remote@gmail.com", gemini5h: 80, claude5h: 49.9, source: "d20")
+        let lowRemote = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-120),
+            snapshots: lowRemoteSnapshots,
+            errors: [:],
+            activeAgySources: active,
+            agySourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(lowRemote, MenuOpenRefreshPlan(refreshAll: false, refreshCodex: false, agySources: [.remote("d20")]))
+
+        // Codex 5h < 50% -> refreshes only Codex
+        var lowCodexSnapshots = healthySnapshots
+        lowCodexSnapshots["Codex"] = codexSnap(fiveHour: 45)
+        let lowCodex = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-120),
+            snapshots: lowCodexSnapshots,
+            errors: [:],
+            activeAgySources: active,
+            agySourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(lowCodex, MenuOpenRefreshPlan(refreshAll: false, refreshCodex: true, agySources: []))
+
+        // Stale due to error on d20 and Codex -> refreshes both, skips fresh local
+        let staleByError = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-120),
+            snapshots: healthySnapshots,
+            errors: ["Codex": "Network error"],
+            activeAgySources: active,
+            agySourceErrors: [.remote("d20"): "d20: network error"],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(staleByError, MenuOpenRefreshPlan(refreshAll: false, refreshCodex: true, agySources: [.remote("d20")]))
+
+        // Stale due to snapshot age (> 2 * refreshSeconds) on local -> refreshes only local
+        var agedSnapshots = healthySnapshots
+        agedSnapshots[Parse.agyAccountKey("local@gmail.com")] = agySnap("local@gmail.com", gemini5h: 90, claude5h: 90, captured: now.addingTimeInterval(-1300), source: "Local")
+        let staleByAge = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-120),
+            snapshots: agedSnapshots,
+            errors: [:],
+            activeAgySources: active,
+            agySourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(staleByAge, MenuOpenRefreshPlan(refreshAll: false, refreshCodex: false, agySources: [.local]))
+
+        // Past refresh interval -> full refresh
+        let due = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: now.addingTimeInterval(-600),
+            snapshots: healthySnapshots,
+            errors: [:],
+            activeAgySources: active,
+            agySourceErrors: [:],
+            config: config,
+            now: now
+        )
+        XCTAssertEqual(due, MenuOpenRefreshPlan(refreshAll: true, refreshCodex: true, agySources: [.local, .remote("d20")]))
+    }
 }

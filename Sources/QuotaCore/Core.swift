@@ -89,6 +89,18 @@ public enum AgySource: Hashable, Sendable {
     }
 }
 
+public struct MenuOpenRefreshPlan: Equatable, Sendable {
+    public let refreshAll: Bool
+    public let refreshCodex: Bool
+    public let agySources: [AgySource]
+
+    public init(refreshAll: Bool, refreshCodex: Bool, agySources: [AgySource]) {
+        self.refreshAll = refreshAll
+        self.refreshCodex = refreshCodex
+        self.agySources = agySources
+    }
+}
+
 public struct AgyDisplayAccount: Equatable, Sendable {
     public let key: String
     public let email: String?
@@ -556,6 +568,60 @@ public enum Parse {
             guard !values.isEmpty else { return nil }
             return values.reduce(0, +) / Double(values.count)
         }
+    }
+
+    public static func hasLowFiveHourQuota(_ snapshot: Snapshot, threshold: Double = 50) -> Bool {
+        snapshot.rows.contains { row in
+            row.isFiveHour && (row.remaining.map { $0 < threshold } ?? false)
+        }
+    }
+
+    public static func menuOpenRefreshPlan(
+        lastRefreshAttempt: Date?,
+        snapshots: [String: Snapshot],
+        errors: [String: String],
+        activeAgySources: [AgySource: String],
+        agySourceErrors: [AgySource: String],
+        config: Config,
+        lowFiveHourThreshold: Double = 50,
+        now: Date = Date()
+    ) -> MenuOpenRefreshPlan {
+        let configuredAgySources: [AgySource] = config.agyEnabled
+            ? ([.local] + config.agyRemoteHosts.map { .remote($0) })
+            : []
+        if lastRefreshAttempt == nil || now.timeIntervalSince(lastRefreshAttempt!) >= Double(config.refreshSeconds) {
+            return MenuOpenRefreshPlan(
+                refreshAll: true,
+                refreshCodex: config.codexEnabled,
+                agySources: configuredAgySources
+            )
+        }
+
+        let maxAge = Double(config.refreshSeconds * 2)
+        var shouldRefreshCodex = false
+        if config.codexEnabled {
+            let snap = snapshots["Codex"]
+            let isStale = errors["Codex"] != nil || snap == nil || now.timeIntervalSince(snap!.captured) > maxAge
+            let isLow = snap.map { hasLowFiveHourQuota($0, threshold: lowFiveHourThreshold) } ?? false
+            shouldRefreshCodex = isStale || isLow
+        }
+
+        var agyToRefresh: [AgySource] = []
+        for source in configuredAgySources {
+            let email = activeAgySources[source]?.lowercased()
+            let snap = email.flatMap { snapshots[agyAccountKey($0)] }
+            let isStale = agySourceErrors[source] != nil || snap == nil || now.timeIntervalSince(snap!.captured) > maxAge
+            let isLow = snap.map { hasLowFiveHourQuota($0, threshold: lowFiveHourThreshold) } ?? false
+            if isStale || isLow {
+                agyToRefresh.append(source)
+            }
+        }
+
+        return MenuOpenRefreshPlan(
+            refreshAll: false,
+            refreshCodex: shouldRefreshCodex,
+            agySources: agyToRefresh
+        )
     }
 }
 public enum Requests {

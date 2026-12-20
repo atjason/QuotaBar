@@ -134,8 +134,9 @@ private final class ProgressBarView: NSView {
 
 private final class SectionHeaderView: NSView {
     let rightLabel: NSTextField
+    private var spinner: NSProgressIndicator?
 
-    init(title: String, rightText: String, stale: Bool, toolTip: String? = nil) {
+    init(title: String, rightText: String, stale: Bool, refreshing: Bool = false, toolTip: String? = nil) {
         let right = NSTextField(labelWithString: rightText)
         self.rightLabel = right
         super.init(frame: NSRect(x: 0, y: 0, width: panelWidth, height: 22))
@@ -153,8 +154,36 @@ private final class SectionHeaderView: NSView {
         right.alignment = .right
         right.frame = NSRect(x: 150, y: 3, width: panelWidth - 164, height: 16)
         addSubview(right)
+
+        if refreshing {
+            setRefreshing(true)
+        }
     }
     required init?(coder: NSCoder) { nil }
+
+    func setRefreshing(_ refreshing: Bool) {
+        rightLabel.isHidden = refreshing
+        if refreshing {
+            let indicator: NSProgressIndicator
+            if let existing = spinner {
+                indicator = existing
+            } else {
+                let s = NSProgressIndicator(frame: NSRect(x: panelWidth - 26, y: 5, width: 12, height: 12))
+                s.style = .spinning
+                s.controlSize = .mini
+                s.isDisplayedWhenStopped = false
+                s.toolTip = "Refreshing…"
+                addSubview(s)
+                spinner = s
+                indicator = s
+            }
+            indicator.isHidden = false
+            indicator.startAnimation(nil)
+        } else if let spinner {
+            spinner.stopAnimation(nil)
+            spinner.isHidden = true
+        }
+    }
 }
 
 private final class SubSectionLabelView: NSView {
@@ -394,7 +423,8 @@ private final class SettingsWindow: NSWindow {
     var actionRow: NSStackView?
     var settingsMessage: NSTextField?
     private var headerUpdates: [(SectionHeaderView, String)] = []
-    private var agyHeaderUpdates: [(SectionHeaderView, String)] = []
+    private var agyHeaderUpdates: [(header: SectionHeaderView, key: String, email: String?, snapshotSource: String?)] = []
+    private var agyEmptyHeader: SectionHeaderView?
     private var resetUpdates: [(QuotaRowView, Quota)] = []
     private var footerRowView: FooterRowView?
     private var keyMonitor: Any?
@@ -474,6 +504,27 @@ private final class SettingsWindow: NSWindow {
         if let lastRefreshAttempt,
            Date().timeIntervalSince(lastRefreshAttempt) < TimeInterval(config.refreshSeconds) { return }
         refreshAll()
+    }
+
+    private func refreshOnMenuOpen() {
+        let plan = Parse.menuOpenRefreshPlan(
+            lastRefreshAttempt: lastRefreshAttempt,
+            snapshots: snapshots,
+            errors: errors,
+            activeAgySources: activeAgyAccounts,
+            agySourceErrors: agySourceErrors,
+            config: config
+        )
+        if plan.refreshAll {
+            refreshAll()
+            return
+        }
+        if plan.refreshCodex {
+            refreshCodex()
+        }
+        for source in plan.agySources {
+            refreshAntigravitySource(source)
+        }
     }
 
     @objc func refreshNow() { refreshAll() }
@@ -608,7 +659,33 @@ private final class SettingsWindow: NSWindow {
         }
     }
 
+    private func isRefreshingAgyAccount(key: String, email: String?, snapshotSource: String?) -> Bool {
+        guard !refreshingAgySources.isEmpty else { return false }
+        if let email = email?.lowercased() {
+            for source in refreshingAgySources {
+                if activeAgyAccounts[source]?.lowercased() == email {
+                    return true
+                }
+            }
+            if let snapshotSource, !snapshotSource.isEmpty {
+                let candidate: AgySource = snapshotSource == AgySource.local.displayName ? .local : .remote(snapshotSource)
+                if activeAgyAccounts[candidate] == nil, refreshingAgySources.contains(candidate) {
+                    return true
+                }
+            }
+            return false
+        }
+        return key == "Google" && refreshingAgySources.contains(.local)
+    }
+
     private func updateRefreshUI() {
+        for (header, providerKey) in headerUpdates where providerKey == "Codex" {
+            header.setRefreshing(refreshingCodex)
+        }
+        for entry in agyHeaderUpdates {
+            entry.header.setRefreshing(isRefreshingAgyAccount(key: entry.key, email: entry.email, snapshotSource: entry.snapshotSource))
+        }
+        agyEmptyHeader?.setRefreshing(!refreshingAgySources.isEmpty)
         footerRowView?.setRefreshing(refreshing)
         if let btn = saveButton {
             btn.isEnabled = !refreshing
@@ -727,7 +804,7 @@ private final class SettingsWindow: NSWindow {
             }
             return event
         }
-        refreshIfDue()
+        refreshOnMenuOpen()
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -737,8 +814,12 @@ private final class SettingsWindow: NSWindow {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+        for (header, _) in headerUpdates { header.setRefreshing(false) }
+        for entry in agyHeaderUpdates { entry.header.setRefreshing(false) }
+        agyEmptyHeader?.setRefreshing(false)
         headerUpdates.removeAll()
         agyHeaderUpdates.removeAll()
+        agyEmptyHeader = nil
         resetUpdates.removeAll()
         footerRowView = nil
         popover = nil
@@ -762,11 +843,11 @@ private final class SettingsWindow: NSWindow {
                     now: now
                 ).map { ($0.key, $0) }
             )
-            for (header, accountKey) in agyHeaderUpdates {
-                guard let account = accounts[accountKey] else { continue }
+            for entry in agyHeaderUpdates {
+                guard let account = accounts[entry.key] else { continue }
                 let (text, stale) = agyHeaderStatus(for: account, now: now)
-                header.rightLabel.stringValue = text
-                header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
+                entry.header.rightLabel.stringValue = text
+                entry.header.rightLabel.textColor = stale ? .systemOrange : .secondaryLabelColor
             }
         }
         for (rowView, row) in resetUpdates {
@@ -805,13 +886,14 @@ private final class SettingsWindow: NSWindow {
         let now = Date()
         headerUpdates.removeAll(keepingCapacity: true)
         agyHeaderUpdates.removeAll(keepingCapacity: true)
+        agyEmptyHeader = nil
         resetUpdates.removeAll(keepingCapacity: true)
 
         // 1. Codex
         if config.codexEnabled {
             let credits = codexQuotaMatchesCredits ? resetCredits : nil
             let (codexTime, codexStale) = headerTimeStatus(for: "Codex")
-            let codexHeader = SectionHeaderView(title: "Codex", rightText: codexTime, stale: codexStale)
+            let codexHeader = SectionHeaderView(title: "Codex", rightText: codexTime, stale: codexStale, refreshing: refreshingCodex)
             headerUpdates.append((codexHeader, "Codex"))
             rows.append(codexHeader)
 
@@ -846,7 +928,9 @@ private final class SettingsWindow: NSWindow {
             )
 
             if agyAccounts.isEmpty {
-                rows.append(SectionHeaderView(title: "Antigravity", rightText: "", stale: false))
+                let emptyHeader = SectionHeaderView(title: "Antigravity", rightText: "", stale: false, refreshing: !refreshingAgySources.isEmpty)
+                agyEmptyHeader = emptyHeader
+                rows.append(emptyHeader)
                 rows.append(StatusTextView(text: "No quota data yet"))
                 for source in configuredAgySources {
                     if let e = agySourceErrors[source] {
@@ -857,13 +941,19 @@ private final class SettingsWindow: NSWindow {
             } else {
                 for (index, account) in agyAccounts.enumerated() {
                     let (rightText, stale) = agyHeaderStatus(for: account, now: now)
+                    let isAccountRefreshing = isRefreshingAgyAccount(
+                        key: account.key,
+                        email: account.email,
+                        snapshotSource: account.snapshot.source
+                    )
                     let header = SectionHeaderView(
                         title: account.displayLabel,
                         rightText: rightText,
                         stale: stale,
+                        refreshing: isAccountRefreshing,
                         toolTip: account.email
                     )
-                    agyHeaderUpdates.append((header, account.key))
+                    agyHeaderUpdates.append((header: header, key: account.key, email: account.email, snapshotSource: account.snapshot.source))
                     rows.append(header)
 
                     let geminiRows = sortedRows(account.snapshot.rows.filter { Parse.group($0.family) == "Gemini" })
